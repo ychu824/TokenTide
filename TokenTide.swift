@@ -91,6 +91,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let store = Store()
     private var bag: AnyCancellable?
     private var collapseTask: Task<Void, Never>?
+    private var exitWatch: Timer?
 
     private var home = NSPoint.zero
     private var lastGauge = gaugeSize
@@ -240,6 +241,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // widget doesn't flicker when the pointer brushes the edge.
     private func hover(_ inside: Bool) {
         collapseTask?.cancel()
+        collapseTask = nil
         if inside {
             if !store.open { expand() }
         } else {
@@ -253,6 +255,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func expand() {
         gen += 1
+        startExitWatch()
         if !windowIsExpanded {
             store.corner = pickCorner()
             store.panelSize = measuredPanelSize()
@@ -270,6 +273,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func collapse() {
+        stopExitWatch()
         guard store.open else { return }
         gen += 1
         let g = gen
@@ -279,6 +283,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard let self, self.gen == g, !self.store.open else { return }
             self.setWindow(content: self.circleRect)
             self.windowIsExpanded = false
+        }
+    }
+
+    // AppKit can miss mouseExited, most reliably when the pointer jumps to another
+    // display while the panel is open, which left the panel stuck open. While open,
+    // check the pointer position directly as a backstop (cheap: 5 Hz, only while open).
+    private func startExitWatch() {
+        guard exitWatch == nil else { return }
+        exitWatch = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.checkPointer() }
+        }
+    }
+
+    private func stopExitWatch() {
+        exitWatch?.invalidate()
+        exitWatch = nil
+    }
+
+    private func checkPointer() {
+        guard store.open || windowIsExpanded else { stopExitWatch(); return }
+        // Mouse button down = possibly dragging the window; let that finish.
+        guard NSEvent.pressedMouseButtons == 0 else { return }
+        let inside = panel.frame.insetBy(dx: windowMargin, dy: windowMargin).contains(NSEvent.mouseLocation)
+        if inside {
+            if collapseTask != nil { hover(true) }      // came back during the grace period
+        } else if collapseTask == nil {
+            hover(false)                                // missed exit: start the normal grace period
         }
     }
 
