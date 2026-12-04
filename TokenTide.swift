@@ -479,6 +479,10 @@ final class Store: ObservableObject {
     private var backoffLevel = 0                       // consecutive 429s
     private var lastAttempt = Date.distantPast
     private var apiWindows: [UsageWindow] = []         // last good API result (has per-model windows)
+    // Windows the API showed being reset early (Settings → Usage → Resets keeps the
+    // reset time, so it looks like the same window): id -> the usage % before the reset.
+    private var resetFrom: [String: Double] = [:]
+    private var lastDropCheck = Date.distantPast
     private var apiFetchedAt = Date.distantPast
     private var bridgeAt = Date.distantPast            // mtime of the last status-line snapshot used
     @Published var bridgeEnabled = StatusLineBridge.isEnabled
@@ -502,6 +506,7 @@ final class Store: ObservableObject {
         static let pollWithBridge: TimeInterval = 3600  // status line already gives live 5h/7d
         static let pollScoped: TimeInterval = 600       // a per-model weekly limit is near/over the show threshold
         static let scopedWatch: Double = 40             // ...meaning at or above this percent
+        static let resetDrop: Double = 5                // API drop this big in the same window = early reset
         static let hoverStale: TimeInterval = 900       // opening the panel refetches only if older
         static let minGap: TimeInterval = 120           // between any two automatic attempts
         static let manualGap: TimeInterval = 60         // between two manual Refreshes
@@ -595,7 +600,18 @@ final class Store: ObservableObject {
     private func readBridge() {
         guard bridgeEnabled, let snap = StatusLineBridge.read(), snap.at > bridgeAt else { return }
         bridgeAt = snap.at
+        // A big drop inside the same window could be an early reset, or just an old
+        // session's stale numbers. Only the API can tell, so ask it (throttle rules apply).
+        let dropped = snap.windows.contains { w in
+            windows.first(where: { $0.id == w.id }).map {
+                Self.sameWindow($0, w) && $0.pct - w.pct >= Policy.resetDrop
+            } ?? false
+        }
         merge(snap.windows, at: snap.at)
+        if dropped, Date().timeIntervalSince(lastDropCheck) > Policy.hoverStale {
+            lastDropCheck = Date()   // at most one such check per 15 min
+            refresh()
+        }
     }
 
     // Status-line windows (5h/7d, fresher) override the API's; per-model windows
@@ -607,13 +623,30 @@ final class Store: ObservableObject {
     // *previous* response, other Claude Code sessions carry older numbers too, and
     // the usage endpoint trails the response headers. Without this the ring jumped
     // back up during a request and then fell again.
-    private func merge(_ fresh: [UsageWindow], at: Date) {
-        var byId = Dictionary(uniqueKeysWithValues: apiWindows.map { ($0.id, $0) })
-        for w in fresh { byId[w.id] = w }
-        for (id, w) in byId {
-            if let cur = windows.first(where: { $0.id == id }), Self.sameWindow(cur, w), cur.pct > w.pct {
+    //
+    // The exception is an early reset (Settings → Usage → Resets): usage drops to ~0
+    // but the reset time stays the same. The API is trusted to report that (a drop
+    // of 5+ points, see noteResets), and afterwards status-line numbers still at the
+    // pre-reset level are treated as stale.
+    private func merge(_ fresh: [UsageWindow], at: Date, resetIds: Set<String> = []) {
+        let api = Dictionary(uniqueKeysWithValues: apiWindows.map { ($0.id, $0) })
+        var byId = api
+        for w in fresh {
+            if let pre = resetFrom[w.id], let a = api[w.id], Self.sameWindow(a, w), w.pct >= pre - 0.5 {
+                continue   // stale pre-reset reading from an older session
+            }
+            byId[w.id] = w
+        }
+        for (id, w) in byId where !resetIds.contains(id) {
+            if let cur = windows.first(where: { $0.id == id }), Self.sameWindow(cur, w), cur.pct > w.pct,
+               !(resetFrom[id] != nil && cur.pct >= resetFrom[id]! - 0.5) {
                 byId[id] = cur
             }
+        }
+        // A new window (different reset time) ends any early-reset bookkeeping.
+        for (id, _) in resetFrom {
+            if let a = api[id], let cur = byId[id], Self.sameWindow(a, cur) { continue }
+            resetFrom[id] = nil
         }
         let merged = byId.values.filter { Parser.isShown($0.id) }
             .sorted { (Parser.rank($0.id), $0.id) < (Parser.rank($1.id), $1.id) }
@@ -625,6 +658,19 @@ final class Store: ObservableObject {
             UserDefaults.standard.set(updatedAt, forKey: Self.cacheTimeKey)
         }
         if Date().timeIntervalSince(at) < 600, status?.hasPrefix("Rate limited") == true || status?.hasPrefix("Can't reach") == true { status = nil }
+    }
+
+    // Windows the API now reports well below what's on screen, with the same reset
+    // time: an early reset. Returns their ids and remembers the pre-reset level.
+    private func noteResets(_ api: [UsageWindow]) -> Set<String> {
+        var ids = Set<String>()
+        for w in api {
+            guard let cur = windows.first(where: { $0.id == w.id }), Self.sameWindow(cur, w),
+                  cur.pct - w.pct >= Policy.resetDrop else { continue }
+            resetFrom[w.id] = max(resetFrom[w.id] ?? 0, cur.pct)
+            ids.insert(w.id)
+        }
+        return ids
     }
 
     // Same window = both have a reset time and they agree to within 2 min (the API
@@ -743,13 +789,14 @@ final class Store: ObservableObject {
                 backoffLevel = 0
                 notBefore = .distantPast
                 apiFetchedAt = Date()
+                let resets = noteResets(w)
                 apiWindows = w
                 persistTiming()
                 // A fresher status-line snapshot keeps priority for 5h/7d.
                 if bridgeEnabled, let snap = StatusLineBridge.read(), snap.at > apiFetchedAt.addingTimeInterval(-60) {
-                    merge(snap.windows, at: snap.at)
+                    merge(snap.windows, at: snap.at, resetIds: resets)
                 } else {
-                    merge([], at: apiFetchedAt)   // caches only what's displayed, never the raw response
+                    merge([], at: apiFetchedAt, resetIds: resets)   // caches only what's displayed, never the raw response
                 }
                 await refreshPlanIfDue(token: t)
                 status = w.isEmpty ? "No limit fields in response (API changed?)" : nil
