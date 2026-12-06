@@ -1,0 +1,122 @@
+<!doctype html>
+<html><head><meta charset="utf-8">
+<style>
+  html,body{margin:0;width:640px;height:528px;overflow:hidden}
+  body{background:
+    radial-gradient(120% 80% at 75% 105%, #f6c98a 0%, #ee9f6b 28%, rgba(238,159,107,0) 60%),
+    linear-gradient(180deg,#3e5a78 0%,#6f86a0 38%,#c9a48a 70%,#e8b27e 100%);
+    font-family:Inter, sans-serif}
+  .hills{position:absolute;left:0;right:0;bottom:0;height:130px;
+    background:linear-gradient(180deg,#5b4a52 0%,#3a2f3a 100%);
+    clip-path:polygon(0 55%,12% 38%,26% 52%,40% 30%,55% 48%,68% 34%,82% 50%,100% 36%,100% 100%,0 100%)}
+  .hills2{position:absolute;left:0;right:0;bottom:0;height:80px;background:#2b2330;
+    clip-path:polygon(0 60%,18% 40%,34% 62%,52% 44%,70% 66%,86% 46%,100% 58%,100% 100%,0 100%)}
+  #wrap{position:absolute;right:62px;top:62px;transform:scale(1.32);transform-origin:top right}
+  #w{position:absolute;right:0;top:0;overflow:hidden;box-sizing:border-box;
+     -webkit-backdrop-filter:blur(22px) saturate(1.4);backdrop-filter:blur(22px) saturate(1.4)}
+  #gauge{position:absolute;right:0;top:0}
+  #panel{position:absolute;right:0;top:0;width:250px;padding:8px 10px;box-sizing:border-box;color:#1d1d1f}
+  .hdr{display:flex;justify-content:space-between;align-items:baseline;margin:1px 0 4px}
+  .hdr b{font-size:12px;font-weight:600}
+  .hdr span{font-size:10px;color:rgba(0,0,0,.5)}
+  .row{display:flex;align-items:center;gap:6px;font:500 11px/16px "DejaVu Sans Mono",monospace;margin:2px 0}
+  .row .l{width:40px}
+  .bar{width:48px;height:6px;border-radius:3px;background:rgba(0,0,0,.13);position:relative;overflow:hidden}
+  .bar i{position:absolute;left:0;top:0;bottom:0;border-radius:3px}
+  .row .p{width:76px;text-align:right}
+  .row .c{flex:1;text-align:right;color:rgba(0,0,0,.5)}
+  .div{height:1px;background:rgba(0,0,0,.1);margin:6px 0 5px}
+  .mix{font:9px/13px "DejaVu Sans Mono",monospace;color:rgba(0,0,0,.5)}
+  .mix .t{font:500 9px Inter;color:rgba(0,0,0,.35);margin-bottom:2px}
+  .mb{display:flex;align-items:center;gap:6px;margin:2px 0}
+  .mb .k{width:28px}
+  .stack{width:186px;height:4px;border-radius:2px;overflow:hidden;display:flex;background:rgba(0,0,0,.13)}
+  .leg{display:flex;gap:10px;margin-top:2px}
+  .leg i{display:inline-block;width:5px;height:5px;border-radius:50%;margin-right:3px}
+  .foot{font:9px "DejaVu Sans Mono",monospace;color:rgba(0,0,0,.35);margin-top:4px}
+  #cursor{position:absolute;left:0;top:0;width:22px;height:30px;pointer-events:none}
+</style></head>
+<body>
+<div class="hills"></div><div class="hills2"></div>
+<div id="wrap">
+  <div id="w">
+    <svg id="gauge" width="44" height="44" viewBox="0 0 44 44">
+      <circle cx="22" cy="22" r="18" fill="none" stroke="rgba(0,0,0,.15)" stroke-width="4" id="ot"/>
+      <circle cx="22" cy="22" r="18" fill="none" stroke-width="4" stroke-linecap="round" pathLength="100" id="o" transform="rotate(-90 22 22)"/>
+      <circle cx="22" cy="22" r="12" fill="none" stroke="rgba(0,0,0,.15)" stroke-width="4" id="it"/>
+      <circle cx="22" cy="22" r="12" fill="none" stroke-width="4" stroke-linecap="round" pathLength="100" id="i" transform="rotate(-90 22 22)"/>
+      <text x="22" y="25.3" text-anchor="middle" font-family="Inter" font-weight="800" font-size="9.5" fill="#1d1d1f" id="num">62</text>
+    </svg>
+    <div id="panel">
+      <div class="hdr"><b style="color:#D97757">Max 5x</b><span>All good</span></div>
+      <div class="row"><span class="l">5h</span><span class="bar"><i style="width:62%;background:#D97757"></i></span><span class="p">62% left</span><span class="c">↻2h41m</span></div>
+      <div class="row"><span class="l">7d</span><span class="bar"><i style="width:58%;background:#D97757"></i></span><span class="p">58% left</span><span class="c">↻3d4h</span></div>
+      <div class="div"></div>
+      <div class="hdr"><b style="color:#4285F4">Gemini · Pro</b><span></span></div>
+      <div class="row"><span class="l">5h</span><span class="bar"><i style="width:63%;background:#4285F4"></i></span><span class="p">63% left</span><span class="c">↻1h12m</span></div>
+      <div class="row"><span class="l">7d</span><span class="bar"><i style="width:81%;background:#4285F4"></i></span><span class="p">81% left</span><span class="c">↻5d2h</span></div>
+      <div class="div"></div>
+      <div class="hdr"><b style="color:#10A37F">Codex · Plus</b><span>4m ago</span></div>
+      <div class="row"><span class="l">5h</span><span class="bar"><i style="width:84%;background:#10A37F"></i></span><span class="p">84% left</span><span class="c">↻3h50m</span></div>
+      <div class="row"><span class="l">7d</span><span class="bar"><i style="width:72%;background:#10A37F"></i></span><span class="p">72% left</span><span class="c">↻6d1h</span></div>
+      <div class="div"></div>
+      <div class="mix">
+        <div class="t">Model mix · Claude Code only</div>
+        <div class="mb"><span class="k">5h</span><span class="stack"><i style="width:34%;background:#A463F2"></i><i style="width:58%;background:#4269D0"></i><i style="width:8%;background:#EFB118"></i></span></div>
+        <div class="mb"><span class="k">day</span><span class="stack"><i style="width:22%;background:#A463F2"></i><i style="width:71%;background:#4269D0"></i><i style="width:7%;background:#EFB118"></i></span></div>
+        <div class="leg"><span><i style="background:#A463F2"></i>Opus 34/22%</span><span><i style="background:#4269D0"></i>Sonnet 58/71%</span><span><i style="background:#EFB118"></i>Fable 8/7%</span></div>
+      </div>
+      <div class="foot">cache 5h 94% · today 92% · read 21M</div>
+      <div class="foot">tok  5h 3.1M · today 12.4M</div>
+    </div>
+  </div>
+</div>
+<svg id="cursor" viewBox="0 0 22 30"><path d="M2 2 L2 23 L7.5 18 L11 26.5 L14.5 25 L11 16.8 L18.5 16.8 Z" fill="#000" stroke="#fff" stroke-width="1.6" stroke-linejoin="round"/></svg>
+<script>
+const W=250, PANEL=document.getElementById('panel');
+const H=PANEL.offsetHeight;
+const C={claude:[0xD9,0x77,0x57],gemini:[0x42,0x85,0xF4],codex:[0x10,0xA3,0x7F]};
+const lerp=(a,b,t)=>a+(b-a)*t, clamp=t=>Math.max(0,Math.min(1,t));
+const ease=t=>t<.5?4*t*t*t:1-Math.pow(-2*t+2,3)/2;
+const seg=(t,a,b)=>ease(clamp((t-a)/(b-a)));
+const mixc=(a,b,t)=>a.map((v,i)=>Math.round(lerp(v,b[i],t)));
+const rgba=(c,a)=>`rgba(${c[0]},${c[1]},${c[2]},${a})`;
+// ring states (outer, inner, center)
+function ringAt(t){
+  // Claude -> Gemini (5h drops) -> Codex (5h drops)
+  const g=seg(t,6.0,6.6), x=seg(t,8.3,8.9);
+  const gDrop=lerp(63,44,seg(t,5.4,6.0));
+  const xDrop=lerp(84,31,seg(t,7.7,8.3));
+  let col=mixc(C.claude,C.gemini,g); col=mixc(col,C.codex,x);
+  const states=[{o:62,i:58,n:58},{o:gDrop,i:81,n:Math.round(gDrop)},{o:xDrop,i:72,n:Math.round(xDrop)}];
+  // which state is showing (crossfade numbers at switch midpoints)
+  let s = x>0.5?states[2]:g>0.5?states[1]:states[0];
+  const o = lerp(lerp(states[0].o,states[1].o,g),states[2].o,x);
+  const i = lerp(lerp(states[0].i,states[1].i,g),states[2].i,x);
+  // Claude ring shows tightest (7d 58) as center; outer=5h
+  return {o,i,n:Math.round(x>0.5?xDrop:g>0.5?gDrop:62),col};
+}
+function render(t){
+  const open = t<1.2?0 : t<1.75?seg(t,1.2,1.75) : t<4.3?1 : seg(4.85-(t-4.3),4.3,4.85);
+  const op = t<4.3 ? (t<1.2?0:seg(t,1.2,1.75)) : 1-seg(t,4.3,4.85);
+  const w=lerp(44,W,op), h=lerp(44,H,op), r=lerp(22,10,op);
+  const R=ringAt(t), a=R.col;
+  const el=document.getElementById('w');
+  Object.assign(el.style,{width:w+'px',height:h+'px',borderRadius:r+'px',
+    background:`linear-gradient(${rgba(a,.20)},${rgba(a,.20)}), rgba(250,246,243,.72)`,
+    border:`1px solid ${rgba(a,.6)}`,boxShadow:`0 2px 8px ${rgba(a,.28)}`});
+  document.getElementById('gauge').style.opacity=1-clamp(op*1.6);
+  PANEL.style.opacity=clamp((op-.35)/.65);
+  const set=(id,v)=>{const c=document.getElementById(id);c.setAttribute('stroke-dasharray',`${v} 100`);c.setAttribute('stroke',v>20?rgba(a,1):'#E5484D')};
+  set('o',R.o); set('i',R.i);
+  document.getElementById('num').textContent=R.n;
+  // cursor path: rest bottom-left -> onto ring -> into panel -> away -> rest
+  const ringX=640-62-22*1.32, ringY=62+22*1.32;
+  const pts=[[0,330,420],[1.0,ringX+4,ringY+2],[2.6,ringX-120,ringY+150],[3.8,ringX-150,ringY+190],[4.3,250,470],[10,250,470]];
+  let k=0; while(k<pts.length-2 && t>pts[k+1][0]) k++;
+  const [t0,x0,y0]=pts[k],[t1,x1,y1]=pts[k+1]; const u=seg(t,t0,t1);
+  const cur=document.getElementById('cursor'); cur.style.transform=`translate(${lerp(x0,x1,u)}px,${lerp(y0,y1,u)}px)`;
+}
+window.render=render; render(0);
+</script>
+</body></html>
