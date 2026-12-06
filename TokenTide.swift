@@ -29,6 +29,7 @@ import AppKit
 import Combine
 import QuartzCore
 import ServiceManagement
+import SQLite3
 
 @main
 struct TokenTideApp: App {
@@ -1866,6 +1867,7 @@ final class LogIndex: @unchecked Sendable {
             }
         }
         updateCodex(cutoff: cutoff)
+        updateAntigravity(cutoff: cutoff)
         if cutoff > lastCutoff {
             entries = entries.filter { $0.value.t >= cutoff }
             lastCutoff = cutoff
@@ -1928,6 +1930,82 @@ final class LogIndex: @unchecked Sendable {
         }
     }
 
+    // Antigravity CLI keeps one SQLite file per conversation
+    // (~/.gemini/antigravity-cli/conversations/<id>.db). Each model call is a row in
+    // `steps` whose protobuf `metadata` carries the time (field 1: Timestamp) and the
+    // usage (field 9: 1 model enum, 2 new input, 3 output incl. thinking, 5 cached
+    // input). The model's name is in the matching `gen_metadata` row (field 1.19),
+    // read once per model enum. Opened read-only; a busy database is retried later.
+    private var agyStep: [String: Int] = [:]          // highest step idx read, per file
+    private var agyModel: [UInt64: String] = [:]      // model enum -> model id
+    private var agyMod: [String: Date] = [:]          // file mtime at last read
+
+    private func updateAntigravity(cutoff: Date) {
+        let dir = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".gemini/antigravity-cli/conversations")
+        let keys: [URLResourceKey] = [.contentModificationDateKey]
+        for url in (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: keys)) ?? []
+        where url.pathExtension == "db" {
+            let mod = (try? url.resourceValues(forKeys: Set(keys)).contentModificationDate) ?? .distantPast
+            let path = url.path
+            if agyStep[path] == nil && mod < cutoff { continue }
+            if let seen = agyMod[path], mod <= seen { continue }   // unchanged since last read
+            var db: OpaquePointer?
+            guard sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK else { sqlite3_close(db); continue }
+            defer { sqlite3_close(db) }
+            sqlite3_busy_timeout(db, 200)
+            // Re-read the last few steps too: a step's usage is filled in when the call finishes.
+            let from = (agyStep[path] ?? -1) - 20
+            var st: OpaquePointer?
+            guard sqlite3_prepare_v2(db, "SELECT idx, metadata FROM steps WHERE idx > ? ORDER BY idx", -1, &st, nil) == SQLITE_OK else { continue }
+            defer { sqlite3_finalize(st) }
+            sqlite3_bind_int64(st, 1, Int64(from))
+            var maxIdx = agyStep[path] ?? -1
+            while sqlite3_step(st) == SQLITE_ROW {
+                let idx = Int(sqlite3_column_int64(st, 0))
+                maxIdx = max(maxIdx, idx)
+                guard let blob = sqlite3_column_blob(st, 1) else { continue }
+                let meta = Data(bytes: blob, count: Int(sqlite3_column_bytes(st, 1)))
+                ingestAgyStep(meta, idx: idx, path: path, db: db, cutoff: cutoff)
+            }
+            agyStep[path] = maxIdx
+            agyMod[path] = mod
+        }
+    }
+
+    private func ingestAgyStep(_ meta: Data, idx: Int, path: String, db: OpaquePointer?, cutoff: Date) {
+        let f = Proto.fields(meta)
+        guard let usage = f.bytes(9), let ts = f.bytes(1), let secs = Proto.fields(ts).int(1) else { return }
+        let t = Date(timeIntervalSince1970: TimeInterval(secs))
+        guard t >= cutoff else { return }
+        let u = Proto.fields(usage)
+        let input = Int(u.int(2) ?? 0), output = Int(u.int(3) ?? 0), cached = Int(u.int(5) ?? 0)
+        guard input + output > 0 else { return }
+        let modelEnum = u.int(1) ?? 0
+        if agyModel[modelEnum] == nil, let gen = f.bytes(20).flatMap({ Proto.fields($0).int(3) }) {
+            agyModel[modelEnum] = Self.agyModelName(db: db, genIdx: Int64(gen))
+        }
+        let key = "agy:\(path):\(idx)"
+        if let e = entries[key], e.n >= input + output { return }
+        entries[key] = Entry(t: t, fam: Family.of(agyModel[modelEnum] ?? "gemini"), n: input + output,
+                             cacheRead: 0, input: 0, key: key, src: "Antigravity")
+    }
+
+    private static func agyModelName(db: OpaquePointer?, genIdx: Int64) -> String? {
+        var st: OpaquePointer?
+        guard sqlite3_prepare_v2(db, "SELECT data FROM gen_metadata WHERE idx = ?", -1, &st, nil) == SQLITE_OK else { return nil }
+        defer { sqlite3_finalize(st) }
+        sqlite3_bind_int64(st, 1, genIdx)
+        guard sqlite3_step(st) == SQLITE_ROW, let blob = sqlite3_column_blob(st, 0) else { return nil }
+        let d = Data(bytes: blob, count: Int(sqlite3_column_bytes(st, 0)))
+        let top = Proto.fields(d)
+        // 1.19 = model id ("gemini-4-neon"), else 1.21 display name, else 3.28 ("gemini-4-neon-high").
+        if let call = top.bytes(1).map(Proto.fields) {
+            if let s = call.string(19) ?? call.string(21) { return s }
+        }
+        return top.bytes(3).map(Proto.fields)?.string(28)
+    }
+
     private static let codexMarkers = [Data("turn_context".utf8), Data("total_token_usage".utf8)]
 
     private func ingestCodex(_ d: Data, path: String, cutoff: Date) {
@@ -1971,6 +2049,51 @@ final class LogIndex: @unchecked Sendable {
             }
         }
         return s
+    }
+}
+
+// Minimal protobuf wire-format reader: top-level fields of one message.
+enum Proto {
+    struct Fields {
+        var ints: [Int: UInt64] = [:]
+        var blobs: [Int: Data] = [:]
+        func int(_ f: Int) -> UInt64? { ints[f] }
+        func bytes(_ f: Int) -> Data? { blobs[f] }
+        func string(_ f: Int) -> String? { blobs[f].flatMap { String(data: $0, encoding: .utf8) } }
+    }
+
+    // Keeps the first occurrence of each field number; stops at anything malformed.
+    static func fields(_ d: Data) -> Fields {
+        let b = [UInt8](d)
+        var out = Fields()
+        var i = 0
+        func varint() -> UInt64? {
+            var n: UInt64 = 0, shift: UInt64 = 0
+            while i < b.count, shift < 64 {
+                let x = b[i]; i += 1
+                n |= UInt64(x & 0x7f) << shift
+                if x < 0x80 { return n }
+                shift += 7
+            }
+            return nil
+        }
+        while i < b.count {
+            guard let key = varint() else { break }
+            let f = Int(key >> 3)
+            switch key & 7 {
+            case 0:
+                guard let v = varint() else { return out }
+                if out.ints[f] == nil { out.ints[f] = v }
+            case 1: i += 8
+            case 5: i += 4
+            case 2:
+                guard let n = varint(), n <= UInt64(b.count - i) else { return out }
+                if out.blobs[f] == nil { out.blobs[f] = Data(b[i..<(i + Int(n))]) }
+                i += Int(n)
+            default: return out
+            }
+        }
+        return out
     }
 }
 
@@ -2316,7 +2439,7 @@ struct ModelShare: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
-            Text(verbatim: "Model mix · " + (s.sources.isEmpty ? "Claude Code" : ["Claude Code", "Codex"].filter(s.sources.contains).joined(separator: " + ")))
+            Text(verbatim: "Model mix · " + (s.sources.isEmpty ? "Claude Code" : ["Claude Code", "Codex", "Antigravity"].filter(s.sources.contains).joined(separator: " + ")))
                 .font(.system(size: 9, weight: .medium))
                 .foregroundStyle(.tertiary)
             bar("5h", s.by5h, s.total5h)
@@ -2335,7 +2458,7 @@ struct ModelShare: View {
         }
         .font(.system(size: 9, design: .monospaced))
         .foregroundStyle(.secondary)
-        .help("Share of tokens by model (5h / today), from Claude Code's and Codex's local logs. Token share ≠ limit share: bigger models count more against limits. claude.ai, ChatGPT and Antigravity chats aren't included.")
+        .help("Share of tokens by model (5h / today), from Claude Code's, Codex's and Antigravity's local logs. Token share ≠ limit share: bigger models count more against limits. claude.ai, ChatGPT and Gemini app chats aren't included.")
     }
 
     private func bar(_ label: String, _ by: [String: Int], _ total: Int) -> some View {
