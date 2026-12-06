@@ -1532,8 +1532,10 @@ enum GeminiParser {
         let d = o as? [String: Any] ?? [:]
         let p = d["cloudaicompanionProject"]
         let project = (p as? String) ?? ((p as? [String: Any])?["id"] as? String)
-        let tier = ((d["paidTier"] as? [String: Any])?["id"] as? String)
-            ?? ((d["currentTier"] as? [String: Any])?["id"] as? String)
+        // currentTier is what the quota actually follows. paidTier can name a Google
+        // subscription (e.g. AI Pro) that Antigravity isn't using yet.
+        let tier = ((d["currentTier"] as? [String: Any])?["id"] as? String)
+            ?? ((d["paidTier"] as? [String: Any])?["id"] as? String)
         return (project, tier.map(tierName))
     }
 
@@ -1574,8 +1576,11 @@ enum GeminiParser {
             let buckets = ((quota as? [String: Any])?["buckets"] as? [[String: Any]] ?? [])
                 .filter { ($0["modelId"] as? String ?? "").hasPrefix("gemini") }
             if let tight = buckets.min(by: { fraction($0) < fraction($1) }) {
-                out["gemini"] = UsageWindow(id: "gemini", pct: (1 - fraction(tight)) * 100,
-                                            resetsAt: (tight["resetTime"] as? String).flatMap(GeminiCreds.parseDate))
+                // These pools refill on a rolling 5-hour window (the reset time stays
+                // fixed while usage climbs), so one resetting within 5h is the 5h limit.
+                let reset = (tight["resetTime"] as? String).flatMap(GeminiCreds.parseDate)
+                let id = reset.map { $0.timeIntervalSinceNow <= 5 * 3600 + 300 } == true ? "gemini_5h" : "gemini"
+                out[id] = UsageWindow(id: id, pct: (1 - fraction(tight)) * 100, resetsAt: reset)
             }
         }
         // Gemini first, then other pools; 5h before 7d within each.
