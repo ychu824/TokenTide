@@ -359,15 +359,16 @@ struct UsageWindow: Identifiable, Codable {
     // appear in the panel once more than half used, never on the ring, and don't
     // drive the mood. The plan-wide 5h/7d limits are what actually stop you.
     var isGemini: Bool { id.hasPrefix("gemini") }
-    var isScoped: Bool { id != "five_hour" && id != "seven_day" && !isGemini }
+    var isCodex: Bool { id.hasPrefix("codex") }
+    var isScoped: Bool { id != "five_hour" && id != "seven_day" && !isGemini && !isCodex }
     var isVisible: Bool { !isScoped || pct > 50 }
     var left: Double { min(100, max(0, 100 - pct)) }
 
     var label: String {
         switch id {
-        case "five_hour", "gemini_5h": return "5h"
-        case "seven_day", "gemini_7d": return "7d"
-        case "gemini": return "quota"
+        case "five_hour", "gemini_5h", "codex_5h": return "5h"
+        case "seven_day", "gemini_7d", "codex_7d": return "7d"
+        case "gemini", "codex": return "quota"
         case "seven_day_sonnet": return "7d Son."
         default:
             if id.hasPrefix("seven_day_") { return "7d " + id.dropFirst(10).capitalized }
@@ -472,6 +473,8 @@ final class Store: ObservableObject {
     @Published var panelSize = CGSize(width: 250, height: 150)
     @Published var gemini: GeminiState?               // nil when Antigravity CLI isn't installed
     @Published var geminiActiveAt: Date?              // newest Antigravity CLI activity
+    @Published var codex: CodexState?                 // from Codex CLI's own session logs
+    private var codexFileAt = Date.distantPast        // mtime of the newest session log already read
 
     private var token: String?
     private var gToken: (value: String, expiry: Date)?
@@ -545,7 +548,7 @@ final class Store: ObservableObject {
 
     // MARK: Which provider the ring shows
 
-    enum Provider { case claude, gemini }
+    enum Provider { case claude, gemini, codex }
 
     var claudeMain: [UsageWindow] {
         let main = windows.filter { !$0.isScoped }
@@ -559,15 +562,55 @@ final class Store: ObservableObject {
         return g.windows
     }
 
+    // Codex windows from the last week (the logs only update while Codex is used).
+    var codexWindows: [UsageWindow] {
+        guard let c = codex, Date().timeIntervalSince(c.at) < 7 * 86400 else { return [] }
+        return c.windows
+    }
+
+    func limits(for p: Provider) -> [UsageWindow] {
+        switch p {
+        case .claude: return claudeMain
+        case .gemini: return geminiWindows
+        case .codex:  return codexWindows
+        }
+    }
+
+    private func lastUsed(_ p: Provider) -> Date {
+        switch p {
+        case .claude: return stats.lastActivity ?? .distantPast
+        case .gemini: return geminiActiveAt ?? .distantPast
+        case .codex:  return codex?.fileAt ?? .distantPast
+        }
+    }
+
     // The ring shows whichever provider has the least left (its tightest limit).
     // Within a point of each other, the one used most recently wins.
     var ringProvider: Provider {
-        guard let g = geminiWindows.map(\.left).min() else { return .claude }
-        guard let c = claudeMain.map(\.left).min() else { return .gemini }
-        if abs(g - c) < 1 {
-            return (geminiActiveAt ?? .distantPast) > (stats.lastActivity ?? .distantPast) ? .gemini : .claude
+        let cands = [Provider.claude, .gemini, .codex].compactMap { p in
+            limits(for: p).map(\.left).min().map { (p, $0) }
         }
-        return g < c ? .gemini : .claude
+        guard var best = cands.first else { return .claude }
+        for c in cands.dropFirst() {
+            if c.1 < best.1 - 1 || (abs(c.1 - best.1) < 1 && lastUsed(c.0) > lastUsed(best.0)) { best = c }
+        }
+        return best.0
+    }
+
+    // MARK: Codex (OpenAI)
+    //
+    // Codex CLI writes your ChatGPT plan's rate limits into its own session logs
+    // with every response, so this needs no token and no network: just the newest
+    // rollout file. It updates only while Codex is in use.
+    private func tickCodex() {
+        let now = Date()
+        if var c = codex, c.windows.contains(where: { ($0.resetsAt ?? .distantFuture) <= now }) {
+            c.windows = c.windows.map { ($0.resetsAt ?? .distantFuture) <= now ? UsageWindow(id: $0.id, pct: 0, resetsAt: nil) : $0 }
+            codex = c
+        }
+        guard let newest = CodexLogs.newestFiles().first, newest.1 > codexFileAt else { return }
+        codexFileAt = newest.1
+        if let c = CodexLogs.latest() { codex = c }
     }
 
     // MARK: Gemini (Antigravity CLI)
@@ -688,6 +731,7 @@ final class Store: ObservableObject {
         scanTokens()
         if Date().timeIntervalSince(apiFetchedAt) >= pollInterval { refresh() }
         tickGemini()
+        tickCodex()
     }
 
     // How long a fetched result is good for.
@@ -1564,6 +1608,93 @@ enum GeminiNet {
     }
 }
 
+// MARK: - Codex
+
+struct CodexState {
+    var windows: [UsageWindow]
+    var plan: String?
+    var at: Date          // when Codex recorded these numbers
+    var fileAt: Date      // last write to that session log = last Codex use
+}
+
+enum CodexLogs {
+    static var sessions: URL {
+        let env = ProcessInfo.processInfo.environment["CODEX_HOME"]
+        let home = env.map { URL(fileURLWithPath: $0) }
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex")
+        return home.appendingPathComponent("sessions")
+    }
+
+    // Rollout logs from the last 8 days (sessions/YYYY/MM/DD/rollout-*.jsonl), newest first.
+    static func newestFiles() -> [(URL, Date)] {
+        let fm = FileManager.default
+        let cal = Calendar.current
+        var files: [(URL, Date)] = []
+        for i in 0..<8 {
+            guard let day = cal.date(byAdding: .day, value: -i, to: Date()) else { continue }
+            let c = cal.dateComponents([.year, .month, .day], from: day)
+            let dir = sessions.appendingPathComponent(String(format: "%04d/%02d/%02d", c.year ?? 0, c.month ?? 0, c.day ?? 0))
+            for f in (try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
+            where f.pathExtension == "jsonl" {
+                if let m = try? f.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate {
+                    files.append((f, m))
+                }
+            }
+        }
+        return files.sorted { $0.1 > $1.1 }
+    }
+
+    // The most recent rate-limit snapshot across the newest few session logs.
+    static func latest() -> CodexState? {
+        for (f, m) in newestFiles().prefix(10) {
+            if let s = snapshot(in: f, fileAt: m) { return s }
+        }
+        return nil
+    }
+
+    // Reads only the file's tail and walks it backwards to the last token_count
+    // event that carries rate_limits.
+    private static func snapshot(in url: URL, fileAt: Date) -> CodexState? {
+        guard let h = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? h.close() }
+        let size = (try? h.seekToEnd()) ?? 0
+        let chunk: UInt64 = 512 * 1024
+        try? h.seek(toOffset: size > chunk ? size - chunk : 0)
+        guard let data = try? h.readToEnd(), let text = String(data: data, encoding: .utf8) else { return nil }
+        for line in text.split(separator: "\n").reversed() where line.contains("rate_limits") {
+            guard let d = line.data(using: .utf8),
+                  let o = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any],
+                  let p = o["payload"] as? [String: Any], p["type"] as? String == "token_count",
+                  let rl = p["rate_limits"] as? [String: Any] else { continue }
+            // Model-specific pools (e.g. limit_id "codex_bengalfox") aren't the plan-wide limit.
+            if let lid = rl["limit_id"] as? String, lid != "codex" { continue }
+            let at = (o["timestamp"] as? String).flatMap(GeminiCreds.parseDate) ?? fileAt
+            var ws: [String: UsageWindow] = [:]
+            for key in ["primary", "secondary"] {
+                guard let w = rl[key] as? [String: Any],
+                      let used = (w["used_percent"] as? NSNumber)?.doubleValue else { continue }
+                let mins = (w["window_minutes"] as? NSNumber)?.doubleValue ?? 0
+                let id = mins == 0 ? "codex" : mins <= 600 ? "codex_5h" : mins >= 9000 ? "codex_7d" : "codex"
+                var reset: Date?
+                if let n = (w["resets_at"] as? NSNumber)?.doubleValue {
+                    reset = Date(timeIntervalSince1970: n > 1e12 ? n / 1000 : n)
+                } else if let s = w["resets_at"] as? String {
+                    reset = GeminiCreds.parseDate(s)
+                } else if let sec = (w["resets_in_seconds"] as? NSNumber)?.doubleValue {
+                    reset = at.addingTimeInterval(sec)
+                }
+                ws[id] = UsageWindow(id: id, pct: used, resetsAt: reset)
+            }
+            guard !ws.isEmpty else { continue }
+            let order = ["codex_5h", "codex_7d", "codex"]
+            let plan = (rl["plan_type"] as? String).map { $0.prefix(1).uppercased() + $0.dropFirst() }
+            return CodexState(windows: ws.values.sorted { (order.firstIndex(of: $0.id) ?? 9) < (order.firstIndex(of: $1.id) ?? 9) },
+                              plan: plan, at: at, fileAt: fileAt)
+        }
+        return nil
+    }
+}
+
 // MARK: - Network
 
 // The only code that talks to the network. One host, HTTPS only, ephemeral session
@@ -1861,6 +1992,7 @@ var gaugeSize: CGFloat { WidgetSize.current.points }
 // limit (<= 20% left) switches to red so the warning still reads at a glance.
 let claudeAccent = hex(0xD97757)
 let geminiAccent = hex(0x4285F4)    // Google blue
+let codexAccent = hex(0x10A37F)     // OpenAI green
 let warnRed = hex(0xE5484D)
 
 func leftColor(_ left: Double, _ accent: Color = claudeAccent) -> Color {
@@ -1868,7 +2000,20 @@ func leftColor(_ left: Double, _ accent: Color = claudeAccent) -> Color {
 }
 
 extension Store.Provider {
-    var accent: Color { self == .gemini ? geminiAccent : claudeAccent }
+    var accent: Color {
+        switch self {
+        case .claude: return claudeAccent
+        case .gemini: return geminiAccent
+        case .codex:  return codexAccent
+        }
+    }
+    var name: String {
+        switch self {
+        case .claude: return "Claude"
+        case .gemini: return "Gemini"
+        case .codex:  return "Codex"
+        }
+    }
 }
 
 // Root view. The window is resized once per transition; this view morphs a single
@@ -1890,10 +2035,10 @@ struct MeterView: View {
                 ExpandedPanel(store: store)
                     .transition(.opacity)
             } else {
-                Gauge(windows: provider == .gemini ? store.geminiWindows : store.claudeMain,
+                Gauge(windows: store.limits(for: provider),
                       failed: provider == .claude && store.windows.isEmpty && store.status != nil,
                       accent: accent,
-                      name: provider == .gemini ? "Gemini" : "Claude")
+                      name: provider.name)
                     .transition(.opacity)
             }
         }
@@ -1977,6 +2122,20 @@ struct ExpandedPanel: View {
                             .foregroundStyle(.secondary)
                     }
                     ForEach(store.geminiWindows) { WindowRow(w: $0, now: ctx.date, accent: geminiAccent) }
+                }
+                if let c = store.codex, !store.codexWindows.isEmpty {
+                    Divider().opacity(0.4)
+                    HStack(alignment: .firstTextBaseline) {
+                        Text(verbatim: "Codex" + (c.plan.map { " · \($0)" } ?? ""))
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(codexAccent)
+                        Spacer(minLength: 0)
+                        Text(verbatim: String(ageText(c.at, now: ctx.date).dropFirst(3)))
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                            .help("Codex writes these numbers to its logs with each response, so they're as of your last Codex request.")
+                    }
+                    ForEach(store.codexWindows) { WindowRow(w: $0, now: ctx.date, accent: codexAccent) }
                 }
                 UpdateRow(updater: updater)
                 if store.stats.totalDay > 0 {

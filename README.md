@@ -54,7 +54,7 @@ Details and threat model: [SECURITY.md](SECURITY.md).
 - **Limits**: 5-hour and 7-day windows, each with % left and a reset countdown, turning red at 20% or less. Per-model weekly limits such as **7d Fable** (Max and Ultra can spend up to half the week on Fable) appear quietly in the panel only once more than 50% used. They never take over the ring.
 - **Model mix**: share of Claude Code tokens by Opus / Sonnet / Fable / Haiku, for the current 5-hour window and for today
 - **Tokens**: Claude Code tokens in the current 5-hour window and today
-- **Gemini** (if you use [Antigravity CLI](https://antigravity.google)): your Gemini limits in their own section. The ring shows whichever of Claude or Gemini has the least left, and the widget's tint switches to blue when it's Gemini.
+- **Gemini** (if you use [Antigravity CLI](https://antigravity.google)) and **Codex** (if you use [Codex CLI](https://github.com/openai/codex)): their limits in sections of their own. The ring shows whichever of Claude, Gemini or Codex has the least left, and the widget's tint follows it: clay for Claude, blue for Gemini, green for Codex.
 
 The widget floats above every window, on every Space and over full-screen apps. It has no Dock icon and no menu bar item. Drag it anywhere and it remembers the spot. It always expands toward the middle of the screen. Right-click it for **Refresh**, **Launch at Login** and **Quit**.
 
@@ -83,6 +83,7 @@ It then swaps itself in place and relaunches. Your position, size and settings a
 | Limit % and reset times | Claude Code's status line (optional, see below), otherwise `GET api.anthropic.com/api/oauth/usage` with Claude Code's OAuth token | live via status line; otherwise every 10 min while Claude Code is active, 30 min when idle, and when you hover over data older than 15 min |
 | Plan name | `subscriptionType` / `rateLimitTier` in the Keychain entry, with `/api/oauth/profile` as a fallback | once |
 | Tokens and model mix | Claude Code's session logs, `~/.claude/projects/**/*.jsonl` | every 5 s, and when you hover |
+| Codex limits | the `rate_limits` Codex CLI writes into its own session logs, `~/.codex/sessions/**/rollout-*.jsonl` (no token, no network) | every 5 s. Codex records them with each response, so they're as of your last Codex request |
 | Gemini limits | Antigravity CLI's Google token (Keychain item `gemini`) → `POST daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary` and `:retrieveUserQuota` | every 5 min while Antigravity is in use, 30 min otherwise. TokenTide never refreshes the token: once it expires (about an hour after you last used Antigravity), the last numbers stay up with their age |
 
 - **Limits are account-wide.** claude.ai, the desktop app and Claude Code all draw on the same limits.
