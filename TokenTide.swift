@@ -93,6 +93,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var collapseTask: Task<Void, Never>?
     private var exitWatch: Timer?
     private var relayoutPending = false
+    private var dragMonitor: Any?
+    private var dragStart: NSEvent?
 
     private var home = NSPoint.zero
     private var lastGauge = gaugeSize
@@ -146,7 +148,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self?.relayout()
             }
         }
+        // Dragging by the background works on the bare ring, but SwiftUI puts views
+        // inside the expanded panel that swallow mouse-down, so the open panel
+        // couldn't be moved. Start the window drag ourselves once the pointer has
+        // moved a few points with the button down; plain clicks still go through.
+        dragMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .leftMouseDragged, .leftMouseUp]) { [weak self] e in
+            MainActor.assumeIsolated { self?.trackDrag(e) ?? e }
+        }
         store.start()
+    }
+
+    private func trackDrag(_ e: NSEvent) -> NSEvent? {
+        guard e.window === panel else { return e }
+        switch e.type {
+        case .leftMouseDown:
+            dragStart = e
+        case .leftMouseDragged:
+            if let d = dragStart,
+               hypot(e.locationInWindow.x - d.locationInWindow.x, e.locationInWindow.y - d.locationInWindow.y) > 3 {
+                dragStart = nil
+                panel.performDrag(with: d)
+                return nil
+            }
+        default:
+            dragStart = nil
+        }
+        return e
     }
 
     // MARK: Geometry
