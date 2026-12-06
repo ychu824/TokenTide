@@ -84,7 +84,7 @@ It then swaps itself in place and relaunches. Your position, size and settings a
 | Plan name | `subscriptionType` / `rateLimitTier` in the Keychain entry, with `/api/oauth/profile` as a fallback | once |
 | Tokens and model mix | Claude Code's session logs, `~/.claude/projects/**/*.jsonl` | every 5 s, and when you hover |
 | Codex limits | the `rate_limits` Codex CLI writes into its own session logs, `~/.codex/sessions/**/rollout-*.jsonl` (no token, no network) | every 5 s. Codex records them with each response, so they're as of your last Codex request |
-| Gemini limits | Antigravity CLI's Google token (Keychain item `gemini`) → `POST daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary` and `:retrieveUserQuota` | every 5 min while Antigravity is in use, 30 min otherwise. TokenTide never refreshes the token: once it expires (about an hour after you last used Antigravity), the last numbers stay up with their age |
+| Antigravity limits (Gemini, Claude & GPT) | `agy usage --json`, Antigravity CLI's own command. TokenTide never touches your Google login | every 5 min while Antigravity is in use, 30 min otherwise |
 
 - **Limits are account-wide.** claude.ai, the desktop app and Claude Code all draw on the same limits.
 - **Tokens and model mix cover Claude Code only.** claude.ai chats aren't logged locally.

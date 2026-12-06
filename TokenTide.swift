@@ -482,13 +482,9 @@ final class Store: ObservableObject {
     private var codexFileAt = Date.distantPast        // mtime of the newest session log already read
 
     private var token: String?
-    private var gToken: (value: String, expiry: Date)?
     private var gNextAt = Date.distantPast
     private var gBusy = false
-    private var gProject: String?
-    private var gKeychainOffUntil = Date.distantPast   // user denied the Keychain prompt: stop asking for a while
     private static let geminiKey = "TokenTide.gemini"
-    private static let gProjectKey = "TokenTide.gemini.project"
     private var profileAt = Date.distantPast           // last /api/oauth/profile check
     private static let planKey = "TokenTide.plan"
     private static let profileAtKey = "TokenTide.profileAt"
@@ -620,15 +616,16 @@ final class Store: ObservableObject {
 
     // MARK: Gemini (Antigravity CLI)
     //
-    // Antigravity keeps its Google OAuth token in the Keychain and refreshes it
-    // while you use it. TokenTide only reads that token, never refreshes it: when
-    // it has expired (Antigravity idle), the last numbers stay up with their age.
+    // Antigravity's own `agy usage --json` reports its quota groups (Gemini, and
+    // Claude & GPT), each with a 5-hour and a weekly bucket. TokenTide just runs
+    // that: it never touches the Google token or talks to Google itself, and agy
+    // keeps its own login fresh.
     private func tickGemini() {
-        guard GeminiCreds.installed else {
+        guard let agy = Antigravity.binary else {
             if gemini != nil { gemini = nil }
             return
         }
-        let a = GeminiCreds.lastActivity()
+        let a = Antigravity.lastActivity()
         if a != geminiActiveAt { geminiActiveAt = a }
         // A window whose reset time has passed is empty again.
         let now = Date()
@@ -639,64 +636,23 @@ final class Store: ObservableObject {
         guard now >= gNextAt, !gBusy else { return }
         gBusy = true
         Task {
-            await fetchGemini()
+            let data = await Antigravity.usageJSON(agy)
             gBusy = false
+            if let data, let parsed = Antigravity.parse(data), !parsed.windows.isEmpty {
+                let g = GeminiState(windows: parsed.windows, tier: nil, fetchedAt: Date(), groupNames: parsed.names)
+                gemini = g
+                if let enc = try? JSONEncoder().encode(g) { UserDefaults.standard.set(enc, forKey: Self.geminiKey) }
+                gNextAt = Date().addingTimeInterval(geminiPoll)
+            } else {
+                gNextAt = Date().addingTimeInterval(600)   // not signed in, offline, or format changed
+            }
         }
     }
 
+    // 5 min while Antigravity is in use, 30 min otherwise. Each run takes ~2 s.
     private var geminiPoll: TimeInterval {
         if let a = geminiActiveAt, Date().timeIntervalSince(a) < 900 { return 300 }
         return 1800
-    }
-
-    private func geminiToken() -> String? {
-        let now = Date()
-        if let t = gToken, t.expiry.timeIntervalSince(now) > 60 { return t.value }
-        let r = GeminiCreds.token(useKeychain: now >= gKeychainOffUntil)
-        if r.keychainDenied { gKeychainOffUntil = now.addingTimeInterval(6 * 3600) }
-        gToken = r.token
-        return r.token.map(\.value)
-    }
-
-    private func fetchGemini() async {
-        let now = Date()
-        guard let tok = geminiToken() else {
-            gNextAt = now.addingTimeInterval(300)    // expired: Antigravity refreshes it next time it's used
-            return
-        }
-        do {
-            if gProject == nil || gemini?.tier == nil {
-                let (d0, code) = try await GeminiNet.post("loadCodeAssist",
-                    ["metadata": ["ideType": "IDE_UNSPECIFIED", "pluginType": "GEMINI"]], token: tok)
-                guard code == 200 else { return geminiFailed(code) }
-                let info = GeminiParser.account(GeminiParser.json(d0))
-                gProject = info.project ?? gProject
-                UserDefaults.standard.set(gProject, forKey: Self.gProjectKey)
-                if var g = gemini { g.tier = info.tier; gemini = g } else { pendingTier = info.tier }
-            }
-            let body: [String: Any] = gProject.map { ["project": $0] } ?? [:]
-            let (sum, c1) = try await GeminiNet.post("retrieveUserQuotaSummary", body, token: tok)
-            guard c1 == 200 else { return geminiFailed(c1) }
-            let (quota, c2) = try await GeminiNet.post("retrieveUserQuota", body, token: tok)
-            guard c2 == 200 else { return geminiFailed(c2) }
-            let parsed = GeminiParser.windows(summary: GeminiParser.json(sum), quota: GeminiParser.json(quota))
-            let g = GeminiState(windows: parsed.windows, tier: gemini?.tier ?? pendingTier, fetchedAt: Date(),
-                                groupNames: parsed.names)
-            gemini = g
-            if let enc = try? JSONEncoder().encode(g) { UserDefaults.standard.set(enc, forKey: Self.geminiKey) }
-            gNextAt = Date().addingTimeInterval(geminiPoll)
-        } catch {
-            gNextAt = Date().addingTimeInterval(300)
-        }
-    }
-    private var pendingTier: String?
-
-    private func geminiFailed(_ code: Int) {
-        switch code {
-        case 401, 403: gToken = nil; gNextAt = Date().addingTimeInterval(300)   // token went stale
-        case 429:      gNextAt = Date().addingTimeInterval(1800)
-        default:       gNextAt = Date().addingTimeInterval(900)
-        }
     }
 
     func start() {
@@ -717,7 +673,6 @@ final class Store: ObservableObject {
         if let data = d.data(forKey: Self.geminiKey), let g = try? JSONDecoder().decode(GeminiState.self, from: data) {
             gemini = g
         }
-        gProject = d.string(forKey: Self.gProjectKey)
         expireWindows()
         readBridge()
         scanTokens()
@@ -1460,12 +1415,16 @@ func keychainPassword(service: String) -> (String?, Int32) {
     return (String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines), 0)
 }
 
-enum GeminiCreds {
+enum Antigravity {
     private static func path(_ p: String) -> String {
         FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(p).path
     }
 
-    static var installed: Bool { FileManager.default.fileExists(atPath: path(".gemini/antigravity-cli")) }
+    // Apps don't get the shell's PATH, so look where the installer and Homebrew put it.
+    static var binary: String? {
+        [path(".local/bin/agy"), "/opt/homebrew/bin/agy", "/usr/local/bin/agy"]
+            .first { FileManager.default.isExecutableFile(atPath: $0) }
+    }
 
     // Newest write to Antigravity's own history files = when it was last used.
     static func lastActivity() -> Date? {
@@ -1477,113 +1436,54 @@ enum GeminiCreds {
             .max()
     }
 
-    // The freshest unexpired access token: Antigravity's Keychain item (service
-    // "gemini", stored by go-keyring as "go-keyring-base64:<base64 JSON>"), or the
-    // older Gemini CLI file ~/.gemini/oauth_creds.json.
-    static func token(useKeychain: Bool) -> (token: (value: String, expiry: Date)?, keychainDenied: Bool) {
-        var best: (value: String, expiry: Date)?
-        var denied = false
-        if useKeychain {
-            let (s, code) = keychainPassword(service: "gemini")
-            if let s, let t = parseKeyring(s) { best = t }
-            denied = code != 0 && code != 44          // 44 = item not found
-        }
-        if let d = FileManager.default.contents(atPath: path(".gemini/oauth_creds.json")),
-           let o = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any],
-           let tok = o["access_token"] as? String, let ms = (o["expiry_date"] as? NSNumber)?.doubleValue {
-            let e = Date(timeIntervalSince1970: ms / 1000)
-            if best == nil || e > best!.expiry { best = (tok, e) }
-        }
-        guard let b = best, b.expiry.timeIntervalSinceNow > 60 else { return (nil, denied) }
-        return (b, denied)
+    // Runs `agy usage --json` off the main thread, with a 20 s limit.
+    static func usageJSON(_ bin: String) async -> Data? {
+        await Task.detached {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: bin)
+            p.arguments = ["usage", "--json"]
+            let out = Pipe()
+            p.standardOutput = out
+            p.standardError = FileHandle.nullDevice
+            p.standardInput = FileHandle.nullDevice
+            do { try p.run() } catch { return nil }
+            let killer = DispatchWorkItem { if p.isRunning { p.terminate() } }
+            DispatchQueue.global().asyncAfter(deadline: .now() + 20, execute: killer)
+            let data = out.fileHandleForReading.readDataToEndOfFile()   // read before wait: no pipe deadlock
+            p.waitUntilExit()
+            killer.cancel()
+            return p.terminationStatus == 0 ? data : nil
+        }.value
     }
 
-    private static func parseKeyring(_ raw: String) -> (value: String, expiry: Date)? {
-        var s = raw
-        let pfx = "go-keyring-base64:"
-        if s.hasPrefix(pfx), let d = Data(base64Encoded: String(s.dropFirst(pfx.count))),
-           let t = String(data: d, encoding: .utf8) { s = t }
-        guard let d = s.data(using: .utf8),
-              let o = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any],
-              let t = o["token"] as? [String: Any],
-              let tok = t["access_token"] as? String,
-              let e = (t["expiry"] as? String).flatMap(parseDate) else { return nil }
-        return (tok, e)
-    }
-
-    // RFC 3339 with any number of fractional digits ("…46.416616-08:00", "…29Z").
-    static func parseDate(_ s: String) -> Date? {
-        let trimmed = s.replacingOccurrences(of: #"\.\d+"#, with: "", options: .regularExpression)
-        let f = ISO8601DateFormatter()
-        f.formatOptions = [.withInternetDateTime]
-        return f.date(from: trimmed)
-    }
-}
-
-enum GeminiParser {
-    static func json(_ d: Data) -> Any { (try? JSONSerialization.jsonObject(with: d)) ?? [:] }
-
-    // Proto3 JSON leaves out zero values, so a bucket without remainingFraction is empty.
-    private static func fraction(_ b: [String: Any]) -> Double {
-        (b["remainingFraction"] as? NSNumber)?.doubleValue ?? 0
-    }
-
-    static func account(_ o: Any) -> (project: String?, tier: String?) {
-        let d = o as? [String: Any] ?? [:]
-        let p = d["cloudaicompanionProject"]
-        let project = (p as? String) ?? ((p as? [String: Any])?["id"] as? String)
-        // currentTier is what the quota actually follows. paidTier can name a Google
-        // subscription (e.g. AI Pro) that Antigravity isn't using yet.
-        let tier = ((d["currentTier"] as? [String: Any])?["id"] as? String)
-            ?? ((d["paidTier"] as? [String: Any])?["id"] as? String)
-        return (project, tier.map(tierName))
-    }
-
-    // "free-tier" -> "Free", "g1-pro-tier" -> "G1 Pro"
-    static func tierName(_ id: String) -> String {
-        id.replacingOccurrences(of: "-tier", with: "")
-            .split(separator: "-").map { $0.capitalized }.joined(separator: " ")
-    }
-
-    // The quota summary has one group per pool, each with a 5-hour and a weekly
-    // bucket: Gemini, and "Claude and GPT models" (bucket ids "3p-5h", "3p-weekly").
-    // If it has no Gemini group (seen on the free tier), Gemini comes from the
-    // per-model buckets instead, where Gemini models share pools; the tightest
-    // pool is the one that stops you.
-    static func windows(summary: Any, quota: Any) -> (windows: [UsageWindow], names: [String: String]) {
+    // {"command":{"data":{"groups":[{"name":"Gemini Models","buckets":[
+    //   {"id":"gemini-5h","window":"5h","remaining_fraction":0.39,"reset_time":"…Z"}, …]}, …]}}}
+    // Buckets with id "gemini-…" become gemini_5h / gemini_7d; other pools (e.g.
+    // "3p-…" = Claude & GPT) become agy_<key>_5h / agy_<key>_7d.
+    static func parse(_ data: Data) -> (windows: [UsageWindow], names: [String: String])? {
+        guard let o = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let cmd = o["command"] as? [String: Any], let d = cmd["data"] as? [String: Any],
+              let groups = d["groups"] as? [[String: Any]] else { return nil }
         var out: [String: UsageWindow] = [:]
         var names: [String: String] = [:]
-        let groups = (summary as? [String: Any])?["groups"] as? [[String: Any]] ?? []
         for g in groups {
-            let display = g["displayName"] as? String ?? ""
+            let display = g["name"] as? String ?? ""
             for b in g["buckets"] as? [[String: Any]] ?? [] {
-                let bid = (b["bucketId"] as? String ?? "").lowercased()
-                let key = String(bid.split(separator: "-").first ?? "")
+                let bid = (b["id"] as? String ?? "").lowercased()
+                let key = String(bid.split(separator: "-").first ?? "").filter { $0.isLetter || $0.isNumber }
                 let isGem = key == "gemini" || (key.isEmpty && display.lowercased().contains("gemini"))
+                guard isGem || !key.isEmpty else { continue }
                 let win = (b["window"] as? String ?? bid).lowercased()
                 let suffix = win.contains("week") ? "_7d" : win.contains("5h") ? "_5h" : ""
-                let safe = key.filter { $0.isLetter || $0.isNumber }
-                guard isGem || !safe.isEmpty else { continue }
-                let id = isGem ? "gemini" + suffix : "agy_\(safe)" + suffix
-                if !isGem { names[safe] = shortName(display, fallback: safe.uppercased()) }
-                let w = UsageWindow(id: id, pct: (1 - fraction(b)) * 100,
-                                    resetsAt: (b["resetTime"] as? String).flatMap(GeminiCreds.parseDate))
-                if let cur = out[id], cur.pct >= w.pct { continue }
-                out[id] = w
+                let id = isGem ? "gemini" + suffix : "agy_\(key)" + suffix
+                if !isGem { names[key] = shortName(display, fallback: key.uppercased()) }
+                // Proto3 JSON leaves out zero values, so a missing fraction means empty.
+                let left = (b["remaining_fraction"] as? NSNumber)?.doubleValue ?? 0
+                // "1970-01-01T00:00:00Z" means no reset pending (nothing used yet).
+                let reset = (b["reset_time"] as? String).flatMap(parseDate).flatMap { $0.timeIntervalSince1970 > 0 ? $0 : nil }
+                out[id] = UsageWindow(id: id, pct: (1 - left) * 100, resetsAt: reset)
             }
         }
-        if !out.keys.contains(where: { $0.hasPrefix("gemini") }) {
-            let buckets = ((quota as? [String: Any])?["buckets"] as? [[String: Any]] ?? [])
-                .filter { ($0["modelId"] as? String ?? "").hasPrefix("gemini") }
-            if let tight = buckets.min(by: { fraction($0) < fraction($1) }) {
-                // These pools refill on a rolling 5-hour window (the reset time stays
-                // fixed while usage climbs), so one resetting within 5h is the 5h limit.
-                let reset = (tight["resetTime"] as? String).flatMap(GeminiCreds.parseDate)
-                let id = reset.map { $0.timeIntervalSinceNow <= 5 * 3600 + 300 } == true ? "gemini_5h" : "gemini"
-                out[id] = UsageWindow(id: id, pct: (1 - fraction(tight)) * 100, resetsAt: reset)
-            }
-        }
-        // Gemini first, then other pools; 5h before 7d within each.
         func rank(_ w: UsageWindow) -> (Int, String, Int) {
             (w.agyGroup == "gemini" ? 0 : 1, w.agyGroup, w.label == "5h" ? 0 : w.label == "7d" ? 1 : 2)
         }
@@ -1597,46 +1497,13 @@ enum GeminiParser {
             .trimmingCharacters(in: .whitespaces)
         return t.isEmpty ? fallback : t
     }
-}
 
-// Same rules as Net, for Google's Code Assist backend (what Antigravity CLI uses):
-// one host, HTTPS, ephemeral session, no redirects. Only the Gemini token goes here.
-enum GeminiNet {
-    static let host = "daily-cloudcode-pa.googleapis.com"
-
-    private final class NoRedirects: NSObject, URLSessionTaskDelegate {
-        func urlSession(_ session: URLSession, task: URLSessionTask,
-                        willPerformHTTPRedirection response: HTTPURLResponse,
-                        newRequest request: URLRequest,
-                        completionHandler: @escaping (URLRequest?) -> Void) {
-            completionHandler(nil)
-        }
-    }
-
-    private static let session: URLSession = {
-        let c = URLSessionConfiguration.ephemeral
-        c.urlCache = nil
-        c.httpCookieStorage = nil
-        c.httpShouldSetCookies = false
-        c.urlCredentialStorage = nil
-        c.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
-        c.timeoutIntervalForRequest = 15
-        return URLSession(configuration: c, delegate: NoRedirects(), delegateQueue: nil)
-    }()
-
-    static func post(_ method: String, _ body: [String: Any], token: String) async throws -> (Data, Int) {
-        guard let url = URL(string: "https://\(host)/v1internal:\(method)") else { throw URLError(.badURL) }
-        var req = URLRequest(url: url)
-        req.httpMethod = "POST"
-        req.httpBody = try JSONSerialization.data(withJSONObject: body)
-        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.setValue("antigravity", forHTTPHeaderField: "User-Agent")
-        let (data, resp) = try await session.data(for: req)
-        guard let http = resp as? HTTPURLResponse, http.url?.host == host else {
-            throw URLError(.badServerResponse)
-        }
-        return (data, http.statusCode)
+    // RFC 3339 with any number of fractional digits ("…46.416616-08:00", "…29Z").
+    static func parseDate(_ s: String) -> Date? {
+        let trimmed = s.replacingOccurrences(of: #"\.\d+"#, with: "", options: .regularExpression)
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime]
+        return f.date(from: trimmed)
     }
 }
 
@@ -1700,7 +1567,7 @@ enum CodexLogs {
                   let rl = p["rate_limits"] as? [String: Any] else { continue }
             // Model-specific pools (e.g. limit_id "codex_bengalfox") aren't the plan-wide limit.
             if let lid = rl["limit_id"] as? String, lid != "codex" { continue }
-            let at = (o["timestamp"] as? String).flatMap(GeminiCreds.parseDate) ?? fileAt
+            let at = (o["timestamp"] as? String).flatMap(Antigravity.parseDate) ?? fileAt
             var ws: [String: UsageWindow] = [:]
             for key in ["primary", "secondary"] {
                 guard let w = rl[key] as? [String: Any],
@@ -1711,7 +1578,7 @@ enum CodexLogs {
                 if let n = (w["resets_at"] as? NSNumber)?.doubleValue {
                     reset = Date(timeIntervalSince1970: n > 1e12 ? n / 1000 : n)
                 } else if let s = w["resets_at"] as? String {
-                    reset = GeminiCreds.parseDate(s)
+                    reset = Antigravity.parseDate(s)
                 } else if let sec = (w["resets_in_seconds"] as? NSNumber)?.doubleValue {
                     reset = at.addingTimeInterval(sec)
                 }
@@ -2145,7 +2012,7 @@ struct ExpandedPanel: View {
                 if let g = store.gemini, !store.geminiWindows.isEmpty {
                     Divider().opacity(0.4)
                     HStack(alignment: .firstTextBaseline) {
-                        Text(verbatim: "Antigravity" + (g.tier.map { " · \($0)" } ?? ""))
+                        Text(verbatim: "Antigravity")
                             .font(.system(size: 12, weight: .semibold))
                             .foregroundStyle(geminiAccent)
                         Spacer(minLength: 0)
