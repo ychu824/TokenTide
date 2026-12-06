@@ -358,7 +358,9 @@ struct UsageWindow: Identifiable, Codable {
     // Per-model weekly limits (7d Fable, 7d Opus, …) are secondary: they only
     // appear in the panel once more than half used, never on the ring, and don't
     // drive the mood. The plan-wide 5h/7d limits are what actually stop you.
-    var isGemini: Bool { id.hasPrefix("gemini") }
+    var isGemini: Bool { id.hasPrefix("gemini") || id.hasPrefix("agy_") }   // everything from Antigravity
+    // Antigravity quota group: "gemini", or another pool such as "3p" (Claude & GPT).
+    var agyGroup: String { id.hasPrefix("agy_") ? String(id.dropFirst(4).split(separator: "_").first ?? "") : "gemini" }
     var isCodex: Bool { id.hasPrefix("codex") }
     var isScoped: Bool { id != "five_hour" && id != "seven_day" && !isGemini && !isCodex }
     var isVisible: Bool { !isScoped || pct > 50 }
@@ -369,6 +371,9 @@ struct UsageWindow: Identifiable, Codable {
         case "five_hour", "gemini_5h", "codex_5h": return "5h"
         case "seven_day", "gemini_7d", "codex_7d": return "7d"
         case "gemini", "codex": return "quota"
+        case _ where id.hasPrefix("agy_") && id.hasSuffix("_5h"): return "5h"
+        case _ where id.hasPrefix("agy_") && id.hasSuffix("_7d"): return "7d"
+        case _ where id.hasPrefix("agy_"): return "quota"
         case "seven_day_sonnet": return "7d Son."
         default:
             if id.hasPrefix("seven_day_") { return "7d " + id.dropFirst(10).capitalized }
@@ -674,8 +679,9 @@ final class Store: ObservableObject {
             guard c1 == 200 else { return geminiFailed(c1) }
             let (quota, c2) = try await GeminiNet.post("retrieveUserQuota", body, token: tok)
             guard c2 == 200 else { return geminiFailed(c2) }
-            let ws = GeminiParser.windows(summary: GeminiParser.json(sum), quota: GeminiParser.json(quota))
-            let g = GeminiState(windows: ws, tier: gemini?.tier ?? pendingTier, fetchedAt: Date())
+            let parsed = GeminiParser.windows(summary: GeminiParser.json(sum), quota: GeminiParser.json(quota))
+            let g = GeminiState(windows: parsed.windows, tier: gemini?.tier ?? pendingTier, fetchedAt: Date(),
+                                groupNames: parsed.names)
             gemini = g
             if let enc = try? JSONEncoder().encode(g) { UserDefaults.standard.set(enc, forKey: Self.geminiKey) }
             gNextAt = Date().addingTimeInterval(geminiPoll)
@@ -1434,6 +1440,7 @@ struct GeminiState: Codable {
     var windows: [UsageWindow]
     var tier: String?
     var fetchedAt: Date
+    var groupNames: [String: String]? = nil   // agyGroup -> display name, e.g. "3p" -> "Claude & GPT"
 }
 
 // Runs /usr/bin/security for a generic password. The secret comes back over a
@@ -1536,34 +1543,54 @@ enum GeminiParser {
             .split(separator: "-").map { $0.capitalized }.joined(separator: " ")
     }
 
-    // Paid plans: a Gemini group in the quota summary with 5-hour and weekly buckets.
-    // Otherwise (free tier): per-model buckets, where Gemini models share pools; the
-    // tightest pool is the one that stops you.
-    static func windows(summary: Any, quota: Any) -> [UsageWindow] {
+    // The quota summary has one group per pool, each with a 5-hour and a weekly
+    // bucket: Gemini, and "Claude and GPT models" (bucket ids "3p-5h", "3p-weekly").
+    // If it has no Gemini group (seen on the free tier), Gemini comes from the
+    // per-model buckets instead, where Gemini models share pools; the tightest
+    // pool is the one that stops you.
+    static func windows(summary: Any, quota: Any) -> (windows: [UsageWindow], names: [String: String]) {
         var out: [String: UsageWindow] = [:]
+        var names: [String: String] = [:]
         let groups = (summary as? [String: Any])?["groups"] as? [[String: Any]] ?? []
         for g in groups {
-            let name = "\(g["displayName"] ?? "") \(g["description"] ?? "")".lowercased()
+            let display = g["displayName"] as? String ?? ""
             for b in g["buckets"] as? [[String: Any]] ?? [] {
                 let bid = (b["bucketId"] as? String ?? "").lowercased()
-                guard bid.hasPrefix("gemini") || (name.contains("gemini") && !bid.hasPrefix("3p")) else { continue }
+                let key = String(bid.split(separator: "-").first ?? "")
+                let isGem = key == "gemini" || (key.isEmpty && display.lowercased().contains("gemini"))
                 let win = (b["window"] as? String ?? bid).lowercased()
-                let id = win.contains("week") ? "gemini_7d" : win.contains("5h") ? "gemini_5h" : "gemini"
+                let suffix = win.contains("week") ? "_7d" : win.contains("5h") ? "_5h" : ""
+                let safe = key.filter { $0.isLetter || $0.isNumber }
+                guard isGem || !safe.isEmpty else { continue }
+                let id = isGem ? "gemini" + suffix : "agy_\(safe)" + suffix
+                if !isGem { names[safe] = shortName(display, fallback: safe.uppercased()) }
                 let w = UsageWindow(id: id, pct: (1 - fraction(b)) * 100,
                                     resetsAt: (b["resetTime"] as? String).flatMap(GeminiCreds.parseDate))
                 if let cur = out[id], cur.pct >= w.pct { continue }
                 out[id] = w
             }
         }
-        if !out.isEmpty {
-            return out.values.sorted { ["gemini_5h", "gemini_7d", "gemini"].firstIndex(of: $0.id) ?? 9
-                                       < ["gemini_5h", "gemini_7d", "gemini"].firstIndex(of: $1.id) ?? 9 }
+        if !out.keys.contains(where: { $0.hasPrefix("gemini") }) {
+            let buckets = ((quota as? [String: Any])?["buckets"] as? [[String: Any]] ?? [])
+                .filter { ($0["modelId"] as? String ?? "").hasPrefix("gemini") }
+            if let tight = buckets.min(by: { fraction($0) < fraction($1) }) {
+                out["gemini"] = UsageWindow(id: "gemini", pct: (1 - fraction(tight)) * 100,
+                                            resetsAt: (tight["resetTime"] as? String).flatMap(GeminiCreds.parseDate))
+            }
         }
-        let buckets = ((quota as? [String: Any])?["buckets"] as? [[String: Any]] ?? [])
-            .filter { ($0["modelId"] as? String ?? "").hasPrefix("gemini") }
-        guard let tight = buckets.min(by: { fraction($0) < fraction($1) }) else { return [] }
-        return [UsageWindow(id: "gemini", pct: (1 - fraction(tight)) * 100,
-                            resetsAt: (tight["resetTime"] as? String).flatMap(GeminiCreds.parseDate))]
+        // Gemini first, then other pools; 5h before 7d within each.
+        func rank(_ w: UsageWindow) -> (Int, String, Int) {
+            (w.agyGroup == "gemini" ? 0 : 1, w.agyGroup, w.label == "5h" ? 0 : w.label == "7d" ? 1 : 2)
+        }
+        return (out.values.sorted { rank($0) < rank($1) }, names)
+    }
+
+    // "Claude and GPT models" -> "Claude & GPT"
+    static func shortName(_ s: String, fallback: String) -> String {
+        let t = s.replacingOccurrences(of: " models", with: "", options: .caseInsensitive)
+            .replacingOccurrences(of: " and ", with: " & ")
+            .trimmingCharacters(in: .whitespaces)
+        return t.isEmpty ? fallback : t
     }
 }
 
@@ -2010,7 +2037,7 @@ extension Store.Provider {
     var name: String {
         switch self {
         case .claude: return "Claude"
-        case .gemini: return "Gemini"
+        case .gemini: return "Antigravity"
         case .codex:  return "Codex"
         }
     }
@@ -2113,7 +2140,7 @@ struct ExpandedPanel: View {
                 if let g = store.gemini, !store.geminiWindows.isEmpty {
                     Divider().opacity(0.4)
                     HStack(alignment: .firstTextBaseline) {
-                        Text(verbatim: "Gemini" + (g.tier.map { " · \($0)" } ?? ""))
+                        Text(verbatim: "Antigravity" + (g.tier.map { " · \($0)" } ?? ""))
                             .font(.system(size: 12, weight: .semibold))
                             .foregroundStyle(geminiAccent)
                         Spacer(minLength: 0)
@@ -2121,7 +2148,17 @@ struct ExpandedPanel: View {
                             .font(.system(size: 10))
                             .foregroundStyle(.secondary)
                     }
-                    ForEach(store.geminiWindows) { WindowRow(w: $0, now: ctx.date, accent: geminiAccent) }
+                    // One caption per pool: "Gemini", "Claude & GPT".
+                    let ws = store.geminiWindows
+                    ForEach(Array(ws.enumerated()), id: \.element.id) { i, w in
+                        if i == 0 || ws[i - 1].agyGroup != w.agyGroup {
+                            Text(verbatim: w.agyGroup == "gemini" ? "Gemini" : (g.groupNames?[w.agyGroup] ?? w.agyGroup.uppercased()))
+                                .font(.system(size: 9, weight: .medium))
+                                .foregroundStyle(.tertiary)
+                                .padding(.top, i == 0 ? 0 : 2)
+                        }
+                        WindowRow(w: w, now: ctx.date, accent: geminiAccent)
+                    }
                 }
                 if let c = store.codex, !store.codexWindows.isEmpty {
                     Divider().opacity(0.4)
