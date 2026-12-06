@@ -153,14 +153,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // inside the expanded panel that swallow mouse-down, so the open panel
         // couldn't be moved. Start the window drag ourselves once the pointer has
         // moved a few points with the button down; plain clicks still go through.
+        // Local monitors run on the main thread; only a Bool crosses the isolation boundary.
         dragMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .leftMouseDragged, .leftMouseUp]) { [weak self] e in
-            MainActor.assumeIsolated { self?.trackDrag(e) ?? e }
+            nonisolated(unsafe) let ev = e
+            let consumed = MainActor.assumeIsolated { self?.trackDrag(ev) ?? false }
+            return consumed ? nil : e
         }
         store.start()
     }
 
-    private func trackDrag(_ e: NSEvent) -> NSEvent? {
-        guard e.window === panel else { return e }
+    // Returns true when the event started a window drag (and should be swallowed).
+    private func trackDrag(_ e: NSEvent) -> Bool {
+        guard e.window === panel else { return false }
         switch e.type {
         case .leftMouseDown:
             dragStart = e
@@ -169,12 +173,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                hypot(e.locationInWindow.x - d.locationInWindow.x, e.locationInWindow.y - d.locationInWindow.y) > 3 {
                 dragStart = nil
                 panel.performDrag(with: d)
-                return nil
+                return true
             }
         default:
             dragStart = nil
         }
-        return e
+        return false
     }
 
     // MARK: Geometry
@@ -1979,7 +1983,7 @@ final class LogIndex: @unchecked Sendable {
         let t = Date(timeIntervalSince1970: TimeInterval(secs))
         guard t >= cutoff else { return }
         let u = Proto.fields(usage)
-        let input = Int(u.int(2) ?? 0), output = Int(u.int(3) ?? 0), cached = Int(u.int(5) ?? 0)
+        let input = Int(u.int(2) ?? 0), output = Int(u.int(3) ?? 0)   // 5 = cached input, not counted
         guard input + output > 0 else { return }
         let modelEnum = u.int(1) ?? 0
         if agyModel[modelEnum] == nil, let gen = f.bytes(20).flatMap({ Proto.fields($0).int(3) }) {
