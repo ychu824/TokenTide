@@ -430,6 +430,7 @@ struct TokenStats: Equatable {
     var by5h: [String: Int] = [:]
     var byDay: [String: Int] = [:]
     var lastActivity: Date?      // newest Claude Code API call seen in the logs
+    var sources: Set<String> = []  // which tools contributed tokens today ("Claude Code", "Codex")
     // Prompt caching: tokens read from cache vs all input tokens
     // (uncached input + cache writes + cache reads).
     var cacheRead5h = 0, input5h = 0
@@ -445,7 +446,7 @@ enum Family {
     // Known families keep a fixed position and color. Anything else is named from
     // its model id ("claude-<family>-…"), so a new model appears as its own family
     // instead of disappearing into "Other".
-    static let known = ["Opus", "Sonnet", "Fable", "Haiku"]
+    static let known = ["Opus", "Sonnet", "Fable", "Haiku", "GPT", "Gemini"]
     static let modelWords: Set<String> = ["opus", "sonnet", "fable", "mythos", "haiku"]
 
     static func of(_ model: String?) -> String {
@@ -454,6 +455,8 @@ enum Family {
         if m.contains("sonnet") { return "Sonnet" }
         if m.contains("fable") || m.contains("mythos") { return "Fable" }
         if m.contains("haiku") { return "Haiku" }
+        if m.contains("gemini") { return "Gemini" }
+        if m.contains("gpt") || m.contains("codex") || m.range(of: #"^o\d"#, options: .regularExpression) != nil { return "GPT" }
         // claude-<family>-5-2, claude-<family>-5-2-20261101, …
         if let r = m.range(of: #"^claude-([a-z]+)-"#, options: .regularExpression) {
             let fam = m[r].dropFirst(7).dropLast()
@@ -476,10 +479,12 @@ enum Family {
         case "Sonnet": return hex(0x4269D0)   // blue
         case "Fable":  return hex(0xEFB118)   // yellow
         case "Haiku":  return hex(0x6CC5B0)   // teal
+        case "GPT":    return hex(0x3CA951)   // green
+        case "Gemini": return hex(0x97BBF5)   // light blue
         case "Other":  return hex(0x9498A0)   // gray
         default:
             // Unknown family: a stable pick from the rest of the palette.
-            let rest: [UInt32] = [0xFF725C, 0x3CA951, 0xFF8AB7, 0x97BBF5, 0x9C6B4E]
+            let rest: [UInt32] = [0xFF725C, 0xFF8AB7, 0x9C6B4E]
             let h = f.unicodeScalars.reduce(0) { ($0 &* 31 &+ Int($1.value)) & 0x7fffffff }
             return hex(rest[h % rest.count])
         }
@@ -1811,7 +1816,12 @@ final class LogIndex: @unchecked Sendable {
         let cacheRead: Int
         let input: Int       // input + cache writes + cache reads
         let key: String
+        var src = "Claude Code"
     }
+    // Codex: token counts are cumulative per session file, so remember the last
+    // total and the current model for each file between incremental reads.
+    private var codexTotal: [String: Int] = [:]
+    private var codexModel: [String: String] = [:]
 
     private var offsets: [String: UInt64] = [:]
     private var entries: [String: Entry] = [:]     // one per API response (message id)
@@ -1855,6 +1865,7 @@ final class LogIndex: @unchecked Sendable {
                 offsets[path] = off + UInt64(complete.count)
             }
         }
+        updateCodex(cutoff: cutoff)
         if cutoff > lastCutoff {
             entries = entries.filter { $0.value.t >= cutoff }
             lastCutoff = cutoff
@@ -1887,10 +1898,65 @@ final class LogIndex: @unchecked Sendable {
                              key: key)
     }
 
+    // Codex CLI session logs (~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl), last 2 days.
+    // turn_context lines carry the model; token_count events carry cumulative usage,
+    // so each event's tokens are the growth since the previous one in that file.
+    private func updateCodex(cutoff: Date) {
+        let fm = FileManager.default
+        let cal = Calendar.current
+        for i in 0..<2 {
+            guard let day = cal.date(byAdding: .day, value: -i, to: Date()) else { continue }
+            let c = cal.dateComponents([.year, .month, .day], from: day)
+            let dir = CodexLogs.sessions.appendingPathComponent(String(format: "%04d/%02d/%02d", c.year ?? 0, c.month ?? 0, c.day ?? 0))
+            for url in (try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.fileSizeKey])) ?? []
+            where url.pathExtension == "jsonl" {
+                let path = url.path
+                let size = UInt64((try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+                var off = offsets[path] ?? 0
+                if size < off { off = 0; codexTotal[path] = 0 }
+                guard size > off, let fh = try? FileHandle(forReadingFrom: url) else { continue }
+                defer { try? fh.close() }
+                guard (try? fh.seek(toOffset: off)) != nil,
+                      let data = try? fh.readToEnd(),
+                      let lastNL = data.lastIndex(of: 0x0A) else { continue }
+                let complete = data[data.startIndex...lastNL]
+                for line in complete.split(separator: 0x0A) {
+                    ingestCodex(Data(line), path: path, cutoff: cutoff)
+                }
+                offsets[path] = off + UInt64(complete.count)
+            }
+        }
+    }
+
+    private static let codexMarkers = [Data("turn_context".utf8), Data("total_token_usage".utf8)]
+
+    private func ingestCodex(_ d: Data, path: String, cutoff: Date) {
+        guard Self.codexMarkers.contains(where: { d.range(of: $0) != nil }),
+              let o = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any],
+              let p = o["payload"] as? [String: Any] else { return }
+        if o["type"] as? String == "turn_context" {
+            if let m = p["model"] as? String { codexModel[path] = m }
+            return
+        }
+        guard p["type"] as? String == "token_count",
+              let info = p["info"] as? [String: Any],
+              let tot = info["total_token_usage"] as? [String: Any] else { return }
+        func int(_ k: String) -> Int { (tot[k] as? NSNumber)?.intValue ?? 0 }
+        // Same measure as Claude: uncached input + output (cache reads excluded).
+        let total = int("input_tokens") - int("cached_input_tokens") + int("output_tokens")
+        let delta = total - (codexTotal[path] ?? 0)
+        codexTotal[path] = max(total, codexTotal[path] ?? 0)
+        guard delta > 0, let ts = o["timestamp"] as? String, let t = Parser.iso(ts), t >= cutoff else { return }
+        let key = "codex:\(path):\(total)"
+        entries[key] = Entry(t: t, fam: Family.of(codexModel[path] ?? "gpt"), n: delta,
+                             cacheRead: 0, input: 0, key: key, src: "Codex")
+    }
+
     func sum(since5h: Date, sinceDay: Date) -> TokenStats {
         var s = TokenStats()
         for e in entries.values {
-            if s.lastActivity.map({ e.t > $0 }) ?? true { s.lastActivity = e.t }
+            if e.src == "Claude Code", s.lastActivity.map({ e.t > $0 }) ?? true { s.lastActivity = e.t }
+            if e.t >= sinceDay { s.sources.insert(e.src) }
             if e.t >= since5h {
                 s.total5h += e.n
                 s.by5h[e.fam, default: 0] += e.n
@@ -2250,7 +2316,7 @@ struct ModelShare: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
-            Text(verbatim: "Model mix · Claude Code only")
+            Text(verbatim: "Model mix · " + (s.sources.isEmpty ? "Claude Code" : ["Claude Code", "Codex"].filter(s.sources.contains).joined(separator: " + ")))
                 .font(.system(size: 9, weight: .medium))
                 .foregroundStyle(.tertiary)
             bar("5h", s.by5h, s.total5h)
@@ -2269,7 +2335,7 @@ struct ModelShare: View {
         }
         .font(.system(size: 9, design: .monospaced))
         .foregroundStyle(.secondary)
-        .help("Share of Claude Code tokens by model (5h / today). Token share ≠ limit share: Opus and Fable tokens count more against limits. claude.ai chats aren't included.")
+        .help("Share of tokens by model (5h / today), from Claude Code's and Codex's local logs. Token share ≠ limit share: bigger models count more against limits. claude.ai, ChatGPT and Antigravity chats aren't included.")
     }
 
     private func bar(_ label: String, _ by: [String: Int], _ total: Int) -> some View {
