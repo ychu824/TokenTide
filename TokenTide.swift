@@ -92,6 +92,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var bag: AnyCancellable?
     private var collapseTask: Task<Void, Never>?
     private var exitWatch: Timer?
+    private var relayoutPending = false
 
     private var home = NSPoint.zero
     private var lastGauge = gaugeSize
@@ -316,6 +317,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // Keeps the window matched to content changes (e.g. a new limit row appears while
     // open). Skips mid-transition.
     private func relayout() {
+        // Never move or resize the window under a drag: macOS reports the new
+        // position only as the drag goes, so a relayout mid-drag snapped the widget
+        // back to its old spot (and with frequent updates, it couldn't be moved).
+        if NSEvent.pressedMouseButtons != 0 {
+            if !relayoutPending {
+                relayoutPending = true
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 300_000_000)
+                    relayoutPending = false
+                    relayout()
+                }
+            }
+            return
+        }
         if gaugeSize != lastGauge { resizeGauge() }
         guard store.open == windowIsExpanded else { return }
         if windowIsExpanded {
@@ -477,7 +492,7 @@ final class Store: ObservableObject {
     @Published var corner: Corner = .topTrailing
     @Published var panelSize = CGSize(width: 250, height: 150)
     @Published var gemini: GeminiState?               // nil when Antigravity CLI isn't installed
-    @Published var geminiActiveAt: Date?              // newest Antigravity CLI activity
+    var geminiActiveAt: Date?                         // newest Antigravity CLI activity (not published: changes often)
     @Published var codex: CodexState?                 // from Codex CLI's own session logs
     private var codexFileAt = Date.distantPast        // mtime of the newest session log already read
 
@@ -611,7 +626,7 @@ final class Store: ObservableObject {
         }
         guard let newest = CodexLogs.newestFiles().first, newest.1 > codexFileAt else { return }
         codexFileAt = newest.1
-        if let c = CodexLogs.latest() { codex = c }
+        if let c = CodexLogs.latest(), c.at != codex?.at { codex = c }   // publish only new numbers
     }
 
     // MARK: Gemini (Antigravity CLI)
