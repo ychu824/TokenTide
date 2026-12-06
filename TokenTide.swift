@@ -358,13 +358,16 @@ struct UsageWindow: Identifiable, Codable {
     // Per-model weekly limits (7d Fable, 7d Opus, …) are secondary: they only
     // appear in the panel once more than half used, never on the ring, and don't
     // drive the mood. The plan-wide 5h/7d limits are what actually stop you.
-    var isScoped: Bool { id != "five_hour" && id != "seven_day" }
+    var isGemini: Bool { id.hasPrefix("gemini") }
+    var isScoped: Bool { id != "five_hour" && id != "seven_day" && !isGemini }
     var isVisible: Bool { !isScoped || pct > 50 }
+    var left: Double { min(100, max(0, 100 - pct)) }
 
     var label: String {
         switch id {
-        case "five_hour": return "5h"
-        case "seven_day": return "7d"
+        case "five_hour", "gemini_5h": return "5h"
+        case "seven_day", "gemini_7d": return "7d"
+        case "gemini": return "quota"
         case "seven_day_sonnet": return "7d Son."
         default:
             if id.hasPrefix("seven_day_") { return "7d " + id.dropFirst(10).capitalized }
@@ -467,8 +470,17 @@ final class Store: ObservableObject {
     @Published var open = false                       // visual state (drives the morph)
     @Published var corner: Corner = .topTrailing
     @Published var panelSize = CGSize(width: 250, height: 150)
+    @Published var gemini: GeminiState?               // nil when Antigravity CLI isn't installed
+    @Published var geminiActiveAt: Date?              // newest Antigravity CLI activity
 
     private var token: String?
+    private var gToken: (value: String, expiry: Date)?
+    private var gNextAt = Date.distantPast
+    private var gBusy = false
+    private var gProject: String?
+    private var gKeychainOffUntil = Date.distantPast   // user denied the Keychain prompt: stop asking for a while
+    private static let geminiKey = "TokenTide.gemini"
+    private static let gProjectKey = "TokenTide.gemini.project"
     private var profileAt = Date.distantPast           // last /api/oauth/profile check
     private static let planKey = "TokenTide.plan"
     private static let profileAtKey = "TokenTide.profileAt"
@@ -531,6 +543,113 @@ final class Store: ObservableObject {
         }
     }
 
+    // MARK: Which provider the ring shows
+
+    enum Provider { case claude, gemini }
+
+    var claudeMain: [UsageWindow] {
+        let main = windows.filter { !$0.isScoped }
+        return main.isEmpty ? windows : main
+    }
+
+    // Gemini windows worth showing: from the last week, so an uninstalled or
+    // long-unused Antigravity doesn't linger.
+    var geminiWindows: [UsageWindow] {
+        guard let g = gemini, Date().timeIntervalSince(g.fetchedAt) < 7 * 86400 else { return [] }
+        return g.windows
+    }
+
+    // The ring shows whichever provider has the least left (its tightest limit).
+    // Within a point of each other, the one used most recently wins.
+    var ringProvider: Provider {
+        guard let g = geminiWindows.map(\.left).min() else { return .claude }
+        guard let c = claudeMain.map(\.left).min() else { return .gemini }
+        if abs(g - c) < 1 {
+            return (geminiActiveAt ?? .distantPast) > (stats.lastActivity ?? .distantPast) ? .gemini : .claude
+        }
+        return g < c ? .gemini : .claude
+    }
+
+    // MARK: Gemini (Antigravity CLI)
+    //
+    // Antigravity keeps its Google OAuth token in the Keychain and refreshes it
+    // while you use it. TokenTide only reads that token, never refreshes it: when
+    // it has expired (Antigravity idle), the last numbers stay up with their age.
+    private func tickGemini() {
+        guard GeminiCreds.installed else {
+            if gemini != nil { gemini = nil }
+            return
+        }
+        let a = GeminiCreds.lastActivity()
+        if a != geminiActiveAt { geminiActiveAt = a }
+        // A window whose reset time has passed is empty again.
+        let now = Date()
+        if var g = gemini, g.windows.contains(where: { ($0.resetsAt ?? .distantFuture) <= now }) {
+            g.windows = g.windows.map { ($0.resetsAt ?? .distantFuture) <= now ? UsageWindow(id: $0.id, pct: 0, resetsAt: nil) : $0 }
+            gemini = g
+        }
+        guard now >= gNextAt, !gBusy else { return }
+        gBusy = true
+        Task {
+            await fetchGemini()
+            gBusy = false
+        }
+    }
+
+    private var geminiPoll: TimeInterval {
+        if let a = geminiActiveAt, Date().timeIntervalSince(a) < 900 { return 300 }
+        return 1800
+    }
+
+    private func geminiToken() -> String? {
+        let now = Date()
+        if let t = gToken, t.expiry.timeIntervalSince(now) > 60 { return t.value }
+        let r = GeminiCreds.token(useKeychain: now >= gKeychainOffUntil)
+        if r.keychainDenied { gKeychainOffUntil = now.addingTimeInterval(6 * 3600) }
+        gToken = r.token
+        return r.token.map(\.value)
+    }
+
+    private func fetchGemini() async {
+        let now = Date()
+        guard let tok = geminiToken() else {
+            gNextAt = now.addingTimeInterval(300)    // expired: Antigravity refreshes it next time it's used
+            return
+        }
+        do {
+            if gProject == nil || gemini?.tier == nil {
+                let (d0, code) = try await GeminiNet.post("loadCodeAssist",
+                    ["metadata": ["ideType": "IDE_UNSPECIFIED", "pluginType": "GEMINI"]], token: tok)
+                guard code == 200 else { return geminiFailed(code) }
+                let info = GeminiParser.account(GeminiParser.json(d0))
+                gProject = info.project ?? gProject
+                UserDefaults.standard.set(gProject, forKey: Self.gProjectKey)
+                if var g = gemini { g.tier = info.tier; gemini = g } else { pendingTier = info.tier }
+            }
+            let body: [String: Any] = gProject.map { ["project": $0] } ?? [:]
+            let (sum, c1) = try await GeminiNet.post("retrieveUserQuotaSummary", body, token: tok)
+            guard c1 == 200 else { return geminiFailed(c1) }
+            let (quota, c2) = try await GeminiNet.post("retrieveUserQuota", body, token: tok)
+            guard c2 == 200 else { return geminiFailed(c2) }
+            let ws = GeminiParser.windows(summary: GeminiParser.json(sum), quota: GeminiParser.json(quota))
+            let g = GeminiState(windows: ws, tier: gemini?.tier ?? pendingTier, fetchedAt: Date())
+            gemini = g
+            if let enc = try? JSONEncoder().encode(g) { UserDefaults.standard.set(enc, forKey: Self.geminiKey) }
+            gNextAt = Date().addingTimeInterval(geminiPoll)
+        } catch {
+            gNextAt = Date().addingTimeInterval(300)
+        }
+    }
+    private var pendingTier: String?
+
+    private func geminiFailed(_ code: Int) {
+        switch code {
+        case 401, 403: gToken = nil; gNextAt = Date().addingTimeInterval(300)   // token went stale
+        case 429:      gNextAt = Date().addingTimeInterval(1800)
+        default:       gNextAt = Date().addingTimeInterval(900)
+        }
+    }
+
     func start() {
         // Show the last good response immediately (reset times are absolute, so
         // they stay correct); relaunching no longer means a blank widget.
@@ -546,6 +665,10 @@ final class Store: ObservableObject {
         apiFetchedAt = d.object(forKey: Self.apiAtKey) as? Date ?? .distantPast
         notBefore = d.object(forKey: Self.notBeforeKey) as? Date ?? .distantPast
         backoffLevel = d.integer(forKey: Self.backoffKey)
+        if let data = d.data(forKey: Self.geminiKey), let g = try? JSONDecoder().decode(GeminiState.self, from: data) {
+            gemini = g
+        }
+        gProject = d.string(forKey: Self.gProjectKey)
         expireWindows()
         readBridge()
         scanTokens()
@@ -564,6 +687,7 @@ final class Store: ObservableObject {
         readBridge()
         scanTokens()
         if Date().timeIntervalSince(apiFetchedAt) >= pollInterval { refresh() }
+        tickGemini()
     }
 
     // How long a fetched result is good for.
@@ -752,7 +876,7 @@ final class Store: ObservableObject {
     // only extends the throttle), but it does skip the normal poll interval.
     func refresh(manual: Bool = false) {
         let now = Date()
-        if manual { readBridge(); scanTokens(); forcePlanCheck = true }
+        if manual { readBridge(); scanTokens(); forcePlanCheck = true; gNextAt = .distantPast; tickGemini() }
         guard !busy else { return }
         guard now >= notBefore else {
             if manual { status = rateLimitedStatus(force: true) }
@@ -1246,17 +1370,7 @@ enum Credentials {
     // and there's no permission prompt. The token is passed over a pipe (never
     // argv/env) and kept only in memory.
     private static func keychain() -> String? {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/usr/bin/security")
-        p.arguments = ["find-generic-password", "-s", "Claude Code-credentials", "-w"]
-        let out = Pipe()
-        p.standardOutput = out
-        p.standardError = FileHandle.nullDevice
-        do { try p.run() } catch { return nil }
-        let data = out.fileHandleForReading.readDataToEndOfFile()   // read before wait: no pipe deadlock
-        p.waitUntilExit()
-        guard p.terminationStatus == 0 else { return nil }
-        return String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        keychainPassword(service: "Claude Code-credentials").0
     }
 
     private static func parse(_ s: String) -> Creds? {
@@ -1267,6 +1381,186 @@ enum Credentials {
         let plan = planName(sub: oauth["subscriptionType"] as? String,
                             tier: oauth["rateLimitTier"] as? String)
         return Creds(token: token, plan: plan)
+    }
+}
+
+// MARK: - Gemini
+
+struct GeminiState: Codable {
+    var windows: [UsageWindow]
+    var tier: String?
+    var fetchedAt: Date
+}
+
+// Runs /usr/bin/security for a generic password. The secret comes back over a
+// pipe (never argv/env) and stays in memory. Returns the exit status too, so a
+// denied Keychain prompt can be told apart from a missing item (44).
+func keychainPassword(service: String) -> (String?, Int32) {
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: "/usr/bin/security")
+    p.arguments = ["find-generic-password", "-s", service, "-w"]
+    let out = Pipe()
+    p.standardOutput = out
+    p.standardError = FileHandle.nullDevice
+    do { try p.run() } catch { return (nil, -1) }
+    let data = out.fileHandleForReading.readDataToEndOfFile()   // read before wait: no pipe deadlock
+    p.waitUntilExit()
+    guard p.terminationStatus == 0 else { return (nil, p.terminationStatus) }
+    return (String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines), 0)
+}
+
+enum GeminiCreds {
+    private static func path(_ p: String) -> String {
+        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(p).path
+    }
+
+    static var installed: Bool { FileManager.default.fileExists(atPath: path(".gemini/antigravity-cli")) }
+
+    // Newest write to Antigravity's own history files = when it was last used.
+    static func lastActivity() -> Date? {
+        let fm = FileManager.default
+        return [".gemini/antigravity-cli/history.jsonl",
+                ".gemini/antigravity-cli/conversation_summaries.db",
+                ".gemini/antigravity-cli/conversations"]
+            .compactMap { (try? fm.attributesOfItem(atPath: path($0)))?[.modificationDate] as? Date }
+            .max()
+    }
+
+    // The freshest unexpired access token: Antigravity's Keychain item (service
+    // "gemini", stored by go-keyring as "go-keyring-base64:<base64 JSON>"), or the
+    // older Gemini CLI file ~/.gemini/oauth_creds.json.
+    static func token(useKeychain: Bool) -> (token: (value: String, expiry: Date)?, keychainDenied: Bool) {
+        var best: (value: String, expiry: Date)?
+        var denied = false
+        if useKeychain {
+            let (s, code) = keychainPassword(service: "gemini")
+            if let s, let t = parseKeyring(s) { best = t }
+            denied = code != 0 && code != 44          // 44 = item not found
+        }
+        if let d = FileManager.default.contents(atPath: path(".gemini/oauth_creds.json")),
+           let o = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any],
+           let tok = o["access_token"] as? String, let ms = (o["expiry_date"] as? NSNumber)?.doubleValue {
+            let e = Date(timeIntervalSince1970: ms / 1000)
+            if best == nil || e > best!.expiry { best = (tok, e) }
+        }
+        guard let b = best, b.expiry.timeIntervalSinceNow > 60 else { return (nil, denied) }
+        return (b, denied)
+    }
+
+    private static func parseKeyring(_ raw: String) -> (value: String, expiry: Date)? {
+        var s = raw
+        let pfx = "go-keyring-base64:"
+        if s.hasPrefix(pfx), let d = Data(base64Encoded: String(s.dropFirst(pfx.count))),
+           let t = String(data: d, encoding: .utf8) { s = t }
+        guard let d = s.data(using: .utf8),
+              let o = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any],
+              let t = o["token"] as? [String: Any],
+              let tok = t["access_token"] as? String,
+              let e = (t["expiry"] as? String).flatMap(parseDate) else { return nil }
+        return (tok, e)
+    }
+
+    // RFC 3339 with any number of fractional digits ("…46.416616-08:00", "…29Z").
+    static func parseDate(_ s: String) -> Date? {
+        let trimmed = s.replacingOccurrences(of: #"\.\d+"#, with: "", options: .regularExpression)
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime]
+        return f.date(from: trimmed)
+    }
+}
+
+enum GeminiParser {
+    static func json(_ d: Data) -> Any { (try? JSONSerialization.jsonObject(with: d)) ?? [:] }
+
+    // Proto3 JSON leaves out zero values, so a bucket without remainingFraction is empty.
+    private static func fraction(_ b: [String: Any]) -> Double {
+        (b["remainingFraction"] as? NSNumber)?.doubleValue ?? 0
+    }
+
+    static func account(_ o: Any) -> (project: String?, tier: String?) {
+        let d = o as? [String: Any] ?? [:]
+        let p = d["cloudaicompanionProject"]
+        let project = (p as? String) ?? ((p as? [String: Any])?["id"] as? String)
+        let tier = ((d["paidTier"] as? [String: Any])?["id"] as? String)
+            ?? ((d["currentTier"] as? [String: Any])?["id"] as? String)
+        return (project, tier.map(tierName))
+    }
+
+    // "free-tier" -> "Free", "g1-pro-tier" -> "G1 Pro"
+    static func tierName(_ id: String) -> String {
+        id.replacingOccurrences(of: "-tier", with: "")
+            .split(separator: "-").map { $0.capitalized }.joined(separator: " ")
+    }
+
+    // Paid plans: a Gemini group in the quota summary with 5-hour and weekly buckets.
+    // Otherwise (free tier): per-model buckets, where Gemini models share pools; the
+    // tightest pool is the one that stops you.
+    static func windows(summary: Any, quota: Any) -> [UsageWindow] {
+        var out: [String: UsageWindow] = [:]
+        let groups = (summary as? [String: Any])?["groups"] as? [[String: Any]] ?? []
+        for g in groups {
+            let name = "\(g["displayName"] ?? "") \(g["description"] ?? "")".lowercased()
+            for b in g["buckets"] as? [[String: Any]] ?? [] {
+                let bid = (b["bucketId"] as? String ?? "").lowercased()
+                guard bid.hasPrefix("gemini") || (name.contains("gemini") && !bid.hasPrefix("3p")) else { continue }
+                let win = (b["window"] as? String ?? bid).lowercased()
+                let id = win.contains("week") ? "gemini_7d" : win.contains("5h") ? "gemini_5h" : "gemini"
+                let w = UsageWindow(id: id, pct: (1 - fraction(b)) * 100,
+                                    resetsAt: (b["resetTime"] as? String).flatMap(GeminiCreds.parseDate))
+                if let cur = out[id], cur.pct >= w.pct { continue }
+                out[id] = w
+            }
+        }
+        if !out.isEmpty {
+            return out.values.sorted { ["gemini_5h", "gemini_7d", "gemini"].firstIndex(of: $0.id) ?? 9
+                                       < ["gemini_5h", "gemini_7d", "gemini"].firstIndex(of: $1.id) ?? 9 }
+        }
+        let buckets = ((quota as? [String: Any])?["buckets"] as? [[String: Any]] ?? [])
+            .filter { ($0["modelId"] as? String ?? "").hasPrefix("gemini") }
+        guard let tight = buckets.min(by: { fraction($0) < fraction($1) }) else { return [] }
+        return [UsageWindow(id: "gemini", pct: (1 - fraction(tight)) * 100,
+                            resetsAt: (tight["resetTime"] as? String).flatMap(GeminiCreds.parseDate))]
+    }
+}
+
+// Same rules as Net, for Google's Code Assist backend (what Antigravity CLI uses):
+// one host, HTTPS, ephemeral session, no redirects. Only the Gemini token goes here.
+enum GeminiNet {
+    static let host = "daily-cloudcode-pa.googleapis.com"
+
+    private final class NoRedirects: NSObject, URLSessionTaskDelegate {
+        func urlSession(_ session: URLSession, task: URLSessionTask,
+                        willPerformHTTPRedirection response: HTTPURLResponse,
+                        newRequest request: URLRequest,
+                        completionHandler: @escaping (URLRequest?) -> Void) {
+            completionHandler(nil)
+        }
+    }
+
+    private static let session: URLSession = {
+        let c = URLSessionConfiguration.ephemeral
+        c.urlCache = nil
+        c.httpCookieStorage = nil
+        c.httpShouldSetCookies = false
+        c.urlCredentialStorage = nil
+        c.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        c.timeoutIntervalForRequest = 15
+        return URLSession(configuration: c, delegate: NoRedirects(), delegateQueue: nil)
+    }()
+
+    static func post(_ method: String, _ body: [String: Any], token: String) async throws -> (Data, Int) {
+        guard let url = URL(string: "https://\(host)/v1internal:\(method)") else { throw URLError(.badURL) }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.httpBody = try JSONSerialization.data(withJSONObject: body)
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("antigravity", forHTTPHeaderField: "User-Agent")
+        let (data, resp) = try await session.data(for: req)
+        guard let http = resp as? HTTPURLResponse, http.url?.host == host else {
+            throw URLError(.badServerResponse)
+        }
+        return (data, http.statusCode)
     }
 }
 
@@ -1566,10 +1860,15 @@ var gaugeSize: CGFloat { WidgetSize.current.points }
 // Claude brand clay. Used for every healthy bar/ring; only a nearly-exhausted
 // limit (<= 20% left) switches to red so the warning still reads at a glance.
 let claudeAccent = hex(0xD97757)
+let geminiAccent = hex(0x4285F4)    // Google blue
 let warnRed = hex(0xE5484D)
 
-func leftColor(_ left: Double) -> Color {
-    left > 20 ? claudeAccent : warnRed
+func leftColor(_ left: Double, _ accent: Color = claudeAccent) -> Color {
+    left > 20 ? accent : warnRed
+}
+
+extension Store.Provider {
+    var accent: Color { self == .gemini ? geminiAccent : claudeAccent }
 }
 
 // Root view. The window is resized once per transition; this view morphs a single
@@ -1583,15 +1882,18 @@ struct MeterView: View {
         let w = store.open ? store.panelSize.width : gaugeSize
         let h = store.open ? store.panelSize.height : gaugeSize
         let shape = RoundedRectangle(cornerRadius: store.open ? 10 : gaugeSize / 2, style: .continuous)
+        let provider = store.ringProvider
+        let accent = provider.accent
 
         ZStack(alignment: store.corner.alignment) {
             if store.open {
                 ExpandedPanel(store: store)
                     .transition(.opacity)
             } else {
-                Gauge(windows: store.windows.filter { !$0.isScoped }.isEmpty
-                        ? store.windows : store.windows.filter { !$0.isScoped },
-                      failed: store.windows.isEmpty && store.status != nil)
+                Gauge(windows: provider == .gemini ? store.geminiWindows : store.claudeMain,
+                      failed: provider == .claude && store.windows.isEmpty && store.status != nil,
+                      accent: accent,
+                      name: provider == .gemini ? "Gemini" : "Claude")
                     .transition(.opacity)
             }
         }
@@ -1602,11 +1904,12 @@ struct MeterView: View {
             // Claude-clay tinted glass: material for the blur, a clay wash on top.
             ZStack {
                 shape.fill(.regularMaterial)
-                shape.fill(claudeAccent.opacity(0.18))
+                shape.fill(accent.opacity(0.18))
             }
-            .shadow(color: claudeAccent.opacity(0.25), radius: 6, y: 2)
+            .shadow(color: accent.opacity(0.25), radius: 6, y: 2)
         )
-        .overlay(shape.strokeBorder(claudeAccent.opacity(0.6), lineWidth: 1))
+        .overlay(shape.strokeBorder(accent.opacity(0.6), lineWidth: 1))
+        .animation(.easeInOut(duration: 0.4), value: provider)
         .contentShape(shape)
         .help(store.updatedAt.map { "Updated \($0.formatted(date: .omitted, time: .standard))" } ?? "")
         .contextMenu {
@@ -1662,6 +1965,19 @@ struct ExpandedPanel: View {
                         .foregroundStyle(.secondary)
                 }
                 ForEach(store.windows.filter(\.isVisible)) { WindowRow(w: $0, now: ctx.date) }
+                if let g = store.gemini, !store.geminiWindows.isEmpty {
+                    Divider().opacity(0.4)
+                    HStack(alignment: .firstTextBaseline) {
+                        Text(verbatim: "Gemini" + (g.tier.map { " · \($0)" } ?? ""))
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(geminiAccent)
+                        Spacer(minLength: 0)
+                        Text(verbatim: String(ageText(g.fetchedAt, now: ctx.date).dropFirst(3)))
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                    }
+                    ForEach(store.geminiWindows) { WindowRow(w: $0, now: ctx.date, accent: geminiAccent) }
+                }
                 UpdateRow(updater: updater)
                 if store.stats.totalDay > 0 {
                     Divider().opacity(0.4)
@@ -1698,6 +2014,8 @@ struct ExpandedPanel: View {
 struct Gauge: View {
     let windows: [UsageWindow]
     let failed: Bool
+    var accent: Color = claudeAccent
+    var name = "Claude"
 
     private var outer: UsageWindow? { windows.first }
     private var inner: UsageWindow? { windows.dropFirst().first }
@@ -1720,7 +2038,7 @@ struct Gauge: View {
                 .foregroundStyle(failed ? Color.secondary : Color.primary)
         }
         .frame(width: gaugeSize, height: gaugeSize)
-        .help(windows.prefix(2).map { "\($0.label): \(Int(left($0).rounded()))% left" }.joined(separator: " · "))
+        .help(name + " · " + windows.prefix(2).map { "\($0.label): \(Int(left($0).rounded()))% left" }.joined(separator: " · "))
     }
 
     private var center: String {
@@ -1737,7 +2055,7 @@ struct Gauge: View {
             Circle().stroke(Color.primary.opacity(0.15), lineWidth: width)
             Circle()
                 .trim(from: 0, to: l / 100)
-                .stroke(leftColor(l), style: StrokeStyle(lineWidth: width, lineCap: .round))
+                .stroke(leftColor(l, accent), style: StrokeStyle(lineWidth: width, lineCap: .round))
                 .rotationEffect(.degrees(-90))
         }
         .frame(width: diameter, height: diameter)
@@ -1773,6 +2091,7 @@ func fmt(_ n: Int) -> String {
 struct WindowRow: View {
     let w: UsageWindow
     let now: Date
+    var accent: Color = claudeAccent
 
     var body: some View {
         let left = min(100, max(0, 100 - w.pct))
@@ -1783,7 +2102,7 @@ struct WindowRow: View {
                 .frame(width: 60, alignment: .leading)
             ZStack(alignment: .leading) {
                 Capsule().fill(Color.primary.opacity(sub ? 0.1 : 0.15))
-                Capsule().fill(leftColor(left).opacity(sub ? 0.7 : 1)).frame(width: 48 * left / 100)
+                Capsule().fill(leftColor(left, accent).opacity(sub ? 0.7 : 1)).frame(width: 48 * left / 100)
             }
             .frame(width: 48, height: sub ? 4 : 6)
             Text(verbatim: "\(Int(left.rounded()))% left")
