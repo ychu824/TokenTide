@@ -94,6 +94,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var collapseTask: Task<Void, Never>?
     private var exitWatch: Timer?
     private var relayoutPending = false
+    private var hoverMutedUntil = Date.distantPast
+
+    private var pointerOverWidget: Bool {
+        panel.frame.insetBy(dx: windowMargin, dy: windowMargin).contains(NSEvent.mouseLocation)
+    }
     private var dragMonitor: Any?
     private var dragStart: NSEvent?
 
@@ -110,7 +115,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         host = DragHostingView(rootView: MeterView(store: store))
         host.sizingOptions = []                  // we own the window size, not SwiftUI
-        host.onHover = { [weak self] inside in self?.hover(inside) }
+        host.onHover = { [weak self] inside in
+            guard let self else { return }
+            // Switching Spaces (or full-screen apps) slides windows under the pointer, and
+            // AppKit reports that as mouseEntered even when the pointer never touched the
+            // widget, so it briefly popped open. Ignore enters right after a Space change
+            // and any enter where the pointer isn't actually over the widget.
+            if inside && (Date() < self.hoverMutedUntil || !self.pointerOverWidget) { return }
+            self.hover(inside)
+        }
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.hoverMutedUntil = Date().addingTimeInterval(0.8) }
+        }
         measurer = NSHostingView(rootView: ExpandedPanel(store: store))
 
         panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: gaugeSize, height: gaugeSize),
